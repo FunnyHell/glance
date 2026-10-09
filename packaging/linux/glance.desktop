@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Glance
+GenericName=Image Viewer
+GenericName[ru]=Просмотр изображений
+Comment=Fast local image viewer and gallery
+Comment[ru]=Быстрый просмотр и галерея изображений
+Exec=glance %F
+Icon=glance
+Terminal=false
+Categories=Graphics;Viewer;2DGraphics;RasterGraphics;
+MimeType=image/jpeg;image/png;image/gif;image/webp;image/bmp;image/tiff;image/vnd.microsoft.icon;image/x-icon;
+StartupWMClass=glance

@@ -1,0 +1,43 @@
+[package]
+name = "glance-app"
+version.workspace = true
+edition.workspace = true
+
+description = "Fast local image viewer and gallery"
+
+[package.metadata.deb]
+name = "glance"
+maintainer = "Glance developers"
+copyright = "Glance developers"
+section = "graphics"
+priority = "optional"
+depends = "$auto"
+extended-description = "Local image gallery and viewer: fast opening, folder filmstrip, comparison, tags and a simple editor. No accounts, cloud or network."
+assets = [
+    ["target/release/glance", "usr/bin/", "755"],
+    ["../../packaging/linux/glance.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/icons/glance-32.png", "usr/share/icons/hicolor/32x32/apps/glance.png", "644"],
+    ["../../packaging/icons/glance-64.png", "usr/share/icons/hicolor/64x64/apps/glance.png", "644"],
+    ["../../packaging/icons/glance-128.png", "usr/share/icons/hicolor/128x128/apps/glance.png", "644"],
+    ["../../packaging/icons/glance-256.png", "usr/share/icons/hicolor/256x256/apps/glance.png", "644"],
+]
+
+[[bin]]
+name = "glance"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+crossbeam-channel = "0.5.17"
+eframe = { version = "0.36.2", default-features = false, features = ["wgpu", "glow", "default_fonts", "wayland", "x11", "accesskit"] }
+glance-core = { version = "0.1.0", path = "../glance-core" }
+glance-imaging = { version = "0.1.0", path = "../glance-imaging" }
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+tempfile = "3.27.0"

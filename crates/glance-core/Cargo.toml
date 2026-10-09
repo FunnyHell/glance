@@ -1,0 +1,25 @@
+[package]
+name = "glance-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+directories = "6.0.0"
+glance-imaging = { version = "0.1.0", path = "../glance-imaging" }
+interprocess = "2.4.4"
+notify = "8.2.0"
+rayon = "1.12.0"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+toml = "1.1.7"
+tracing = "0.1.44"
+trash = "5.2.9"
+walkdir = "2.5.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }

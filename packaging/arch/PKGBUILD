@@ -1,0 +1,42 @@
+# Maintainer: Glance developers
+pkgname=glance
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast local image viewer and gallery"
+arch=('x86_64' 'aarch64')
+url="https://github.com/glance-viewer/glance"
+license=('custom')
+depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'mesa' 'dbus')
+makedepends=('cargo' 'pkgconf')
+source=()
+sha256sums=()
+
+# Built from the working tree this file lives in: run `makepkg` in packaging/arch.
+_srcroot="$(realpath "${startdir}/../..")"
+
+prepare() {
+  cd "$_srcroot"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_srcroot"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release -p glance-app
+}
+
+check() {
+  cd "$_srcroot"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen --release --workspace
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/glance" "$pkgdir/usr/bin/glance"
+  install -Dm644 "$_srcroot/packaging/linux/glance.desktop" "$pkgdir/usr/share/applications/glance.desktop"
+  for s in 32 64 128 256; do
+    install -Dm644 "$_srcroot/packaging/icons/glance-$s.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/glance.png"
+  done
+}

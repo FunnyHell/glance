@@ -1,0 +1,11 @@
+# Development image for Linux builds and GUI smoke tests (Xvfb / Weston).
+FROM rust:latest
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config \
+      xvfb xauth xdotool imagemagick x11-utils \
+      libx11-6 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxkbcommon-x11-0 \
+      libgl1-mesa-dri libegl1 libgles2 mesa-vulkan-drivers \
+      weston fonts-dejavu-core dbus-x11 \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup component add clippy rustfmt
