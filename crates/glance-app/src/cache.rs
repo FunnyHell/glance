@@ -193,6 +193,9 @@ pub struct CachedThumb {
 impl CachedThumb {
     /// Opacity for a short fade-in after loading (0..=1).
     pub fn fade(&self) -> f32 {
+        if !crate::style::effects() {
+            return 1.0;
+        }
         (self.loaded_at.elapsed().as_secs_f32() / 0.15).min(1.0)
     }
 }

@@ -132,17 +132,13 @@ fn info_from_exif(exif: &exif::Exif) -> ExifInfo {
     }
 }
 
-/// Reads only the orientation; `NORMAL` if missing.
-pub fn read_orientation(path: &Path) -> Orientation {
-    read_exif(path)
-        .and_then(|e| uint(&e, Tag::Orientation))
-        .map(Orientation::from_exif)
-        .unwrap_or_default()
+/// The embedded JPEG thumbnail bytes, if any, plus the orientation of the main image, from
+/// a raw EXIF block (TIFF structure) already read from the file.
+pub fn embedded_thumbnail_from_raw(raw: Vec<u8>) -> Option<(Vec<u8>, Orientation)> {
+    thumbnail_of(&exif::Reader::new().read_raw(raw).ok()?)
 }
 
-/// Returns the embedded JPEG thumbnail bytes, if any, plus the orientation of the main image.
-pub fn embedded_thumbnail(path: &Path) -> Option<(Vec<u8>, Orientation)> {
-    let exif = read_exif(path)?;
+fn thumbnail_of(exif: &exif::Exif) -> Option<(Vec<u8>, Orientation)> {
     let offset = exif
         .get_field(Tag::JPEGInterchangeFormat, In::THUMBNAIL)?
         .value
@@ -156,7 +152,7 @@ pub fn embedded_thumbnail(path: &Path) -> Option<(Vec<u8>, Orientation)> {
     if len == 0 || end > buf.len() {
         return None;
     }
-    let orientation = uint(&exif, Tag::Orientation)
+    let orientation = uint(exif, Tag::Orientation)
         .map(Orientation::from_exif)
         .unwrap_or_default();
     Some((buf[offset..end].to_vec(), orientation))

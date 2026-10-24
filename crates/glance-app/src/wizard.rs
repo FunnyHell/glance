@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// A folder holding several offered ones: path, how many, images in them.
+type Suggestion = (PathBuf, usize, u64);
+
 struct Choice {
     label: String,
     path: PathBuf,
@@ -43,6 +46,10 @@ pub struct Wizard {
     /// Picture counts of the offered folders, computed in the background.
     counts: Option<crossbeam_channel::Receiver<(PathBuf, u32)>>,
     count_cancel: Arc<AtomicBool>,
+    /// Register with the system when the wizard closes (Start menu, "Open with").
+    pub integrate: bool,
+    /// Parent suggestions with the state of the list they were computed for.
+    suggest_cache: Option<((usize, usize, u64), Vec<Suggestion>)>,
 }
 
 impl Wizard {
@@ -101,6 +108,8 @@ impl Wizard {
             picker: None,
             counts: Some(rx),
             count_cancel: cancel,
+            integrate: cfg!(windows),
+            suggest_cache: None,
         }
     }
 
@@ -178,6 +187,87 @@ impl Wizard {
         }
     }
 
+    /// Folders that contain several of the offered ones: watching the parent is one entry
+    /// instead of hundreds. Returns (folder, offered subfolders, images in them).
+    fn parent_suggestions(&self) -> Vec<Suggestion> {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let excluded = |p: &std::path::Path| {
+            p.parent().is_none()
+                || home.as_deref().is_some_and(|h| platform::paths_equal(h, p))
+                || self.roots.iter().any(|(r, _)| platform::paths_equal(r, p))
+        };
+        let mut counts: std::collections::HashMap<PathBuf, (usize, u64)> = std::collections::HashMap::new();
+        let ticked: Vec<&PathBuf> = self.choices.iter().filter(|c| c.checked).map(|c| &c.path).collect();
+        for c in &self.choices {
+            let Some(n) = c.images.filter(|n| *n > 0) else { continue };
+            // Folders inside a ticked one are covered already.
+            if ticked
+                .iter()
+                .any(|t| platform::path_starts_with(&c.path, t) && !platform::paths_equal(&c.path, t))
+            {
+                continue;
+            }
+            for a in c.path.ancestors().skip(1) {
+                if excluded(a) {
+                    break;
+                }
+                let e = counts.entry(a.to_path_buf()).or_default();
+                e.0 += 1;
+                e.1 += n as u64;
+            }
+        }
+        // Of a chain of folders holding the same subfolders, the deepest one is the precise
+        // suggestion: skip folders with a child that holds as many.
+        let loose: std::collections::HashSet<&std::path::Path> = counts
+            .iter()
+            .filter_map(|(p, (n, _))| {
+                let parent = p.parent()?;
+                (counts.get(parent).map(|(pn, _)| pn) == Some(n)).then_some(parent)
+            })
+            .collect();
+        let mut out: Vec<Suggestion> = counts
+            .iter()
+            .filter(|(p, (n, _))| *n >= 3 && !loose.contains(p.as_path()))
+            // Already offered and ticked: nothing to suggest.
+            .filter(|(p, _)| {
+                !self
+                    .choices
+                    .iter()
+                    .any(|c| c.checked && (platform::paths_equal(&c.path, p) || platform::path_starts_with(p, &c.path)))
+            })
+            .map(|(p, (n, i))| (p.clone(), *n, *i))
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(8);
+        out
+    }
+
+    /// Watches `parent` instead of the offered folders inside it.
+    fn choose_parent(&mut self, parent: PathBuf, images: u64) {
+        for c in &mut self.choices {
+            if platform::path_starts_with(&c.path, &parent) && !platform::paths_equal(&c.path, &parent) {
+                c.checked = false;
+            }
+        }
+        match self
+            .choices
+            .iter_mut()
+            .find(|c| platform::paths_equal(&c.path, &parent))
+        {
+            Some(c) => c.checked = true,
+            None => self.choices.insert(
+                0,
+                Choice {
+                    label: platform::display_path(&parent),
+                    path: parent,
+                    images: Some(images.min(u32::MAX as u64) as u32),
+                    samples: Vec::new(),
+                    checked: true,
+                },
+            ),
+        }
+    }
+
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -207,6 +297,20 @@ impl Wizard {
         }
         let mut result = WizardResult::Open;
         let mut start = false;
+        let key = (
+            self.choices.len(),
+            self.choices.iter().filter(|c| c.checked).count(),
+            self.choices.iter().map(|c| c.images.unwrap_or(0) as u64).sum::<u64>(),
+        );
+        let suggestions = match &self.suggest_cache {
+            Some((k, s)) if *k == key => s.clone(),
+            _ => {
+                let s = self.parent_suggestions();
+                self.suggest_cache = Some((key, s.clone()));
+                s
+            }
+        };
+        let mut pick_parent: Option<(PathBuf, u64)> = None;
         egui::Modal::new(egui::Id::new("wizard")).show(ctx, |ui| {
             ui.set_width(720.0);
             ui.heading("Добро пожаловать в Glance");
@@ -215,6 +319,37 @@ impl Wizard {
                     .color(Color32::GRAY),
             );
             ui.add_space(8.0);
+            if !suggestions.is_empty() {
+                ui.label(
+                    RichText::new("Изображения лежат во вложенных папках — можно взять родительскую целиком:").strong(),
+                );
+                for (path, n, images) in &suggestions {
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{} Выбрать", icons::PLUS)).clicked() {
+                            pick_parent = Some((path.clone(), *images));
+                        }
+                        ui.label(platform::display_path(path));
+                        ui.label(
+                            RichText::new(format!("· {n} папок, {images} изобр. (вместе с будущими подпапками)"))
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                    });
+                }
+                ui.add_space(6.0);
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("Отметить все").clicked() {
+                    for c in &mut self.choices {
+                        c.checked = c.images != Some(0);
+                    }
+                }
+                if ui.small_button("Снять все").clicked() {
+                    for c in &mut self.choices {
+                        c.checked = false;
+                    }
+                }
+            });
             egui::ScrollArea::vertical()
                 .max_height(380.0)
                 .auto_shrink([false, true])
@@ -295,6 +430,12 @@ impl Wizard {
                 }
             }
             ui.add_space(8.0);
+            if cfg!(windows) {
+                ui.checkbox(
+                    &mut self.integrate,
+                    "Добавить Glance в меню «Пуск» и в «Открыть с помощью»",
+                );
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 let n = self.choices.iter().filter(|c| c.checked).count();
@@ -318,6 +459,9 @@ impl Wizard {
         if start {
             self.start_search(ctx, library);
         }
+        if let Some((parent, images)) = pick_parent {
+            self.choose_parent(parent, images);
+        }
         if !matches!(result, WizardResult::Open)
             && let Some(s) = &self.search
         {
@@ -333,5 +477,56 @@ impl Drop for Wizard {
         if let Some(s) = &self.search {
             s.cancel.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wizard(paths: &[&str]) -> Wizard {
+        Wizard {
+            choices: paths
+                .iter()
+                .map(|p| Choice {
+                    label: p.to_string(),
+                    path: PathBuf::from(p),
+                    images: Some(10),
+                    samples: Vec::new(),
+                    checked: false,
+                })
+                .collect(),
+            roots: vec![(PathBuf::from(if cfg!(windows) { r"D:\" } else { "/" }), true)],
+            search: None,
+            picker: None,
+            counts: None,
+            count_cancel: Arc::new(AtomicBool::new(false)),
+            integrate: false,
+            suggest_cache: None,
+        }
+    }
+
+    #[test]
+    fn suggests_the_common_parent() {
+        let (a, b, c, other) = if cfg!(windows) {
+            (
+                r"D:\Photos\Trips\a",
+                r"D:\Photos\Trips\b",
+                r"D:\Photos\Trips\c\d",
+                r"D:\Other\x",
+            )
+        } else {
+            ("/Photos/Trips/a", "/Photos/Trips/b", "/Photos/Trips/c/d", "/Other/x")
+        };
+        let mut w = wizard(&[a, b, c, other]);
+        let s = w.parent_suggestions();
+        assert_eq!(s.len(), 1, "{s:?}");
+        let trips = PathBuf::from(a).parent().unwrap().to_path_buf();
+        assert_eq!(s[0].0, trips);
+        assert_eq!((s[0].1, s[0].2), (3, 30));
+        w.choose_parent(trips, 30);
+        assert!(w.choices[0].checked);
+        assert!(w.choices.iter().skip(1).take(3).all(|c| !c.checked));
+        assert!(w.parent_suggestions().is_empty());
     }
 }

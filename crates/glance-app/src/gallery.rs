@@ -13,13 +13,20 @@ use eframe::egui::{
 };
 use glance_core::bindings::Action;
 use glance_core::db::{FileId, FileRec, FolderId, TagId};
-use glance_core::natsort::natural_cmp;
+use glance_core::natsort::natural_key;
 use glance_core::platform;
 use glance_core::settings::{Grouping, SortKey, WatchedFolder};
 use glance_imaging::exif_info::{civil_from_days, format_timestamp};
 use glance_imaging::formats::FileKind;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+mod cell;
+mod tree;
+mod view;
+
+use cell::*;
+use view::*;
 
 /// What the gallery shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,75 +80,6 @@ pub enum GalleryEvent {
     OpenSettings,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct ViewKey {
-    revision: u64,
-    source: Source,
-    search: String,
-    kind: Option<FileKind>,
-    min_rating: u8,
-    favorites: bool,
-    /// (tag, include) pairs, sorted.
-    tags: Vec<(TagId, bool)>,
-    tags_any: bool,
-    sort: SortKey,
-    desc: bool,
-    grouping: Grouping,
-}
-
-struct Group {
-    title: String,
-    start: usize,
-    len: usize,
-}
-
-struct ViewCache {
-    key: ViewKey,
-    items: Vec<FileId>,
-    groups: Vec<Group>,
-}
-
-#[derive(Clone, Copy)]
-enum RowKind {
-    Header(usize),
-    Cells { start: usize, end: usize },
-}
-
-#[derive(Clone, Copy)]
-struct Row {
-    y: f32,
-    h: f32,
-    kind: RowKind,
-}
-
-struct Layout {
-    key: (u64, u32, u32, u32, u32),
-    rows: Vec<Row>,
-    total_h: f32,
-    cols: usize,
-    cell: Vec2,
-    spacing: f32,
-    /// y of each item's row and its column, for hit tests and scrolling.
-    item_pos: Vec<(f32, usize)>,
-}
-
-const HEADER_H: f32 = 30.0;
-const CAPTION_LINE: f32 = 16.0;
-const MONTHS: [&str; 12] = [
-    "Январь",
-    "Февраль",
-    "Март",
-    "Апрель",
-    "Май",
-    "Июнь",
-    "Июль",
-    "Август",
-    "Сентябрь",
-    "Октябрь",
-    "Ноябрь",
-    "Декабрь",
-];
-
 pub struct Gallery {
     pub source: Source,
     /// Browser-style history of the shown folder (side mouse buttons, Alt+arrows).
@@ -157,6 +95,8 @@ pub struct Gallery {
     min_rating: u8,
     favorites_only: bool,
     view: Option<ViewCache>,
+    /// When the view was last rebuilt (rebuilds are throttled during scans).
+    built_at: std::time::Instant,
     layout: Option<Layout>,
     pub selection: HashSet<FileId>,
     anchor: Option<usize>,
@@ -234,6 +174,7 @@ impl Default for Gallery {
             min_rating: 0,
             favorites_only: false,
             view: None,
+            built_at: std::time::Instant::now(),
             layout: None,
             selection: HashSet::new(),
             anchor: None,
@@ -254,259 +195,31 @@ impl Default for Gallery {
     }
 }
 
-fn file_date(f: &FileRec) -> i64 {
-    f.taken.unwrap_or(f.mtime)
-}
-
-fn month_title(ts: i64) -> String {
-    let (y, m, _) = civil_from_days(ts.div_euclid(86_400));
-    format!("{} {y}", MONTHS[(m as usize).saturating_sub(1).min(11)])
-}
-
-fn month_key(ts: i64) -> (i64, u32) {
-    let (y, m, _) = civil_from_days(ts.div_euclid(86_400));
-    (y, m)
-}
-
 impl Gallery {
     /// The current list in display order.
     pub fn items(&self) -> &[FileId] {
         self.view.as_ref().map(|v| v.items.as_slice()).unwrap_or(&[])
     }
 
-    fn view_key(&self, env: &Env<'_>) -> ViewKey {
-        let g = &env.settings.gallery;
-        ViewKey {
-            revision: env.library.revision,
-            source: self.source,
-            search: self.search.trim().to_lowercase(),
-            kind: self.kind_filter,
-            min_rating: self.min_rating,
-            favorites: self.favorites_only,
-            tags: {
-                let mut v: Vec<(TagId, bool)> = self.tag_filter.iter().map(|(k, v)| (*k, *v)).collect();
-                v.sort();
-                v
-            },
-            tags_any: self.tags_any,
-            sort: g.sort,
-            desc: g.sort_descending,
-            grouping: g.grouping,
-        }
-    }
-
-    fn rebuild_view(&mut self, model: &LibraryModel, key: ViewKey) {
-        let started = std::time::Instant::now();
-        let mut ids: Vec<FileId> = match key.source {
-            Source::All => model.files.keys().copied().collect(),
-            Source::Folder(id) => model
-                .subtree(id)
-                .iter()
-                .flat_map(|f| model.by_folder.get(f).cloned().unwrap_or_default())
-                .collect(),
-        };
-        ids.retain(|id| {
-            let Some(f) = model.files.get(id) else { return false };
-            (key.search.is_empty() || f.name.to_lowercase().contains(&key.search))
-                && key.kind.is_none_or(|k| f.kind == k)
-                && f.rating >= key.min_rating
-                && (!key.favorites || f.favorite)
-                && tag_filter_matches(&f.tags, &key.tags, key.tags_any)
-        });
-        let cmp_files = |a: &FileRec, b: &FileRec| {
-            let ord = match key.sort {
-                SortKey::Name => natural_cmp(&a.name, &b.name),
-                SortKey::Modified => a.mtime.cmp(&b.mtime),
-                SortKey::Taken => file_date(a).cmp(&file_date(b)),
-                SortKey::Size => a.size.cmp(&b.size),
-            };
-            let ord = ord.then_with(|| natural_cmp(&a.name, &b.name)).then(a.id.cmp(&b.id));
-            if key.desc { ord.reverse() } else { ord }
-        };
-        let get = |id: &FileId| &model.files[id];
-        let mut groups = Vec::new();
-        match key.grouping {
-            Grouping::None => {
-                ids.sort_by(|a, b| cmp_files(get(a), get(b)));
-                groups.push(Group {
-                    title: String::new(),
-                    start: 0,
-                    len: ids.len(),
-                });
-            }
-            Grouping::Folder => {
-                // Rank folders once; comparing paths inside the sort would be far too slow.
-                let mut folders: Vec<(String, FolderId)> = model
-                    .folders
-                    .values()
-                    .map(|d| (platform::display_path(&d.path), d.id))
-                    .collect();
-                folders.sort_by(|a, b| natural_cmp(&a.0, &b.0).then(a.1.cmp(&b.1)));
-                let rank: std::collections::HashMap<FolderId, usize> =
-                    folders.iter().enumerate().map(|(i, (_, id))| (*id, i)).collect();
-                let rank_of = |f: &FileRec| rank.get(&f.folder).copied().unwrap_or(usize::MAX);
-                ids.sort_by(|a, b| {
-                    let (fa, fb) = (get(a), get(b));
-                    rank_of(fa).cmp(&rank_of(fb)).then_with(|| cmp_files(fa, fb))
-                });
-                let mut start = 0;
-                while start < ids.len() {
-                    let folder = get(&ids[start]).folder;
-                    let end = ids[start..]
-                        .iter()
-                        .position(|id| get(id).folder != folder)
-                        .map_or(ids.len(), |p| start + p);
-                    groups.push(Group {
-                        title: model
-                            .folders
-                            .get(&folder)
-                            .map(|d| platform::display_path(&d.path))
-                            .unwrap_or_default(),
-                        start,
-                        len: end - start,
-                    });
-                    start = end;
-                }
-            }
-            Grouping::Date => {
-                ids.sort_by(|a, b| {
-                    let (fa, fb) = (get(a), get(b));
-                    let ord = month_key(file_date(fa)).cmp(&month_key(file_date(fb)));
-                    let ord = if key.desc { ord.reverse() } else { ord };
-                    ord.then_with(|| cmp_files(fa, fb))
-                });
-                let mut start = 0;
-                while start < ids.len() {
-                    let m = month_key(file_date(get(&ids[start])));
-                    let end = ids[start..]
-                        .iter()
-                        .position(|id| month_key(file_date(get(id))) != m)
-                        .map_or(ids.len(), |p| start + p);
-                    groups.push(Group {
-                        title: month_title(file_date(get(&ids[start]))),
-                        start,
-                        len: end - start,
-                    });
-                    start = end;
-                }
-            }
-        }
-        self.selection.retain(|id| model.files.contains_key(id));
-        tracing::debug!(
-            "gallery view: {} items in {:.1} ms",
-            ids.len(),
-            started.elapsed().as_secs_f64() * 1000.0
-        );
-        self.view = Some(ViewCache {
-            key,
-            items: ids,
-            groups,
-        });
-        self.layout = None;
-    }
-
-    fn caption_lines(env: &Env<'_>) -> u32 {
-        let g = &env.settings.gallery;
-        [g.show_name, g.show_size, g.show_date, g.show_tags]
-            .iter()
-            .filter(|b| **b)
-            .count() as u32
-    }
-
-    fn ensure_layout(&mut self, width: f32, env: &Env<'_>) {
-        let g = &env.settings.gallery;
-        let lines = Self::caption_lines(env);
-        let Some(view) = &self.view else { return };
-        let key = (
-            env.library.revision ^ (view.items.len() as u64).rotate_left(32),
-            width.to_bits(),
-            g.thumb_size.to_bits(),
-            g.spacing.to_bits() ^ lines,
-            view.groups.len() as u32,
-        );
-        if self.layout.as_ref().is_some_and(|l| l.key == key) {
-            return;
-        }
-        let spacing = g.spacing;
-        let cell = vec2(
-            g.thumb_size,
-            g.thumb_size + lines as f32 * CAPTION_LINE + if lines > 0 { 4.0 } else { 0.0 },
-        );
-        let cols = (((width - spacing) / (cell.x + spacing)).floor() as usize).max(1);
-        let mut rows = Vec::new();
-        let mut item_pos = vec![(0.0, 0); view.items.len()];
-        let mut y = spacing;
-        let show_headers = !(view.groups.len() == 1 && view.groups[0].title.is_empty());
-        for (gi, grp) in view.groups.iter().enumerate() {
-            if show_headers {
-                rows.push(Row {
-                    y,
-                    h: HEADER_H,
-                    kind: RowKind::Header(gi),
-                });
-                y += HEADER_H;
-            }
-            let mut i = grp.start;
-            while i < grp.start + grp.len {
-                let end = (i + cols).min(grp.start + grp.len);
-                rows.push(Row {
-                    y,
-                    h: cell.y,
-                    kind: RowKind::Cells { start: i, end },
-                });
-                for (c, pos) in item_pos.iter_mut().enumerate().take(end).skip(i) {
-                    *pos = (y, c - i);
-                }
-                y += cell.y + spacing;
-                i = end;
-            }
-        }
-        self.layout = Some(Layout {
-            key,
-            rows,
-            total_h: y + spacing,
-            cols,
-            cell,
-            spacing,
-            item_pos,
-        });
-    }
-
-    fn cell_rect(l: &Layout, origin: Pos2, idx: usize) -> Rect {
-        let (y, col) = l.item_pos[idx];
-        Rect::from_min_size(
-            origin + vec2(l.spacing + col as f32 * (l.cell.x + l.spacing), y),
-            l.cell,
-        )
-    }
-
-    fn hit(&self, origin: Pos2, p: Pos2) -> Option<usize> {
-        let l = self.layout.as_ref()?;
-        let local = p - origin;
-        let ri = l.rows.partition_point(|r| r.y + r.h < local.y);
-        let row = l.rows.get(ri)?;
-        if local.y < row.y {
-            return None;
-        }
-        if let RowKind::Cells { start, end } = row.kind {
-            let x = local.x - l.spacing;
-            if x < 0.0 {
-                return None;
-            }
-            let col = (x / (l.cell.x + l.spacing)) as usize;
-            let in_cell = x - col as f32 * (l.cell.x + l.spacing) <= l.cell.x;
-            let idx = start + col;
-            if in_cell && idx < end {
-                return Some(idx);
-            }
-        }
-        None
-    }
-
     pub fn ui(&mut self, ui: &mut egui::Ui, env: &mut Env<'_>) -> Vec<GalleryEvent> {
         let mut events = Vec::new();
         let key = self.view_key(env);
-        if self.view.as_ref().is_none_or(|v| v.key != key) {
+        if let Some(v) = &self.view
+            && v.key != key
+        {
+            // While a scan streams in changes, a few rebuilds per second are enough; the
+            // user's own changes (filters, sorting) still apply at once.
+            let only_revision = ViewKey {
+                revision: v.key.revision,
+                ..key.clone()
+            } == v.key;
+            let wait = std::time::Duration::from_millis(250).saturating_sub(self.built_at.elapsed());
+            if only_revision && env.library.scanning.is_some() && !wait.is_zero() {
+                ui.ctx().request_repaint_after(wait);
+            } else {
+                self.rebuild_view(env.library, key);
+            }
+        } else if self.view.is_none() {
             self.rebuild_view(env.library, key);
         }
 
@@ -537,10 +250,9 @@ impl Gallery {
             });
         });
 
-        let bg = env.settings.gallery.background;
+        let bg = crate::style::gallery_bg(ui.ctx(), env.settings);
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            ui.painter()
-                .rect_filled(ui.max_rect(), 0.0, Color32::from_rgb(bg[0], bg[1], bg[2]));
+            ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
             self.grid(ui, env, &mut events);
         });
 
@@ -563,267 +275,8 @@ impl Gallery {
         events
     }
 
-    fn roots_of<'s>(env: &'s Env<'_>) -> &'s [WatchedFolder] {
-        &env.settings.library.folders
-    }
-
-    fn tree_panel(&mut self, ui: &mut egui::Ui, env: &mut Env<'_>, events: &mut Vec<GalleryEvent>) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.heading("Библиотека");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(icons::PLUS).on_hover_text("Добавить папку").clicked() {
-                    events.push(GalleryEvent::AddRoot);
-                }
-                if ui.button(icons::SETTINGS).on_hover_text("Настройки (Ctrl+,)").clicked() {
-                    events.push(GalleryEvent::OpenSettings);
-                }
-                if ui
-                    .button(icons::REFRESH)
-                    .on_hover_text("Пересканировать (F5)")
-                    .clicked()
-                {
-                    events.push(GalleryEvent::Rescan);
-                }
-            });
-        });
-        ui.separator();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let all = env.library.files.len();
-            if ui
-                .selectable_label(self.source == Source::All, format!("Все фото ({all})"))
-                .clicked()
-            {
-                self.go_to(Source::All);
-            }
-            ui.add_space(4.0);
-            let roots: Vec<WatchedFolder> = Self::roots_of(env).to_vec();
-            if roots.is_empty() {
-                ui.label(RichText::new("Папки ещё не добавлены.").color(Color32::GRAY));
-                if ui.button("Мастер первого запуска…").clicked() {
-                    events.push(GalleryEvent::OpenWizard);
-                }
-            }
-            for root in &roots {
-                let id = env
-                    .library
-                    .folders
-                    .values()
-                    .find(|f| platform::paths_equal(&f.path, &root.path))
-                    .map(|f| f.id);
-                match id {
-                    Some(id) => self.folder_node(ui, env, id, Some(root), events),
-                    None => {
-                        let label = format!("{} {} (нет файлов)", icons::FOLDER, platform::display_path(&root.path));
-                        let r = ui.label(RichText::new(label).color(Color32::GRAY));
-                        root_menu(&r, root, events);
-                    }
-                }
-            }
-            self.tags_section(ui, env, events);
-        });
-    }
-
-    fn tags_section(&mut self, ui: &mut egui::Ui, env: &Env<'_>, events: &mut Vec<GalleryEvent>) {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} Теги", icons::TAG)).strong());
-            if !self.tag_filter.is_empty() {
-                let mode = if self.tags_any { "ИЛИ" } else { "И" };
-                if ui
-                    .small_button(mode)
-                    .on_hover_text("Все отмеченные теги (И) или любой из них (ИЛИ)")
-                    .clicked()
-                {
-                    self.tags_any = !self.tags_any;
-                }
-                if ui.small_button(icons::CLOSE).on_hover_text("Сбросить фильтр").clicked() {
-                    self.tag_filter.clear();
-                }
-            }
-        });
-        if env.library.tags.is_empty() {
-            ui.label(
-                RichText::new("Тегов нет. Выделите фото и нажмите T.")
-                    .small()
-                    .color(Color32::GRAY),
-            );
-        }
-        let mut counts: std::collections::HashMap<TagId, usize> = std::collections::HashMap::new();
-        for f in env.library.files.values() {
-            for t in &f.tags {
-                *counts.entry(*t).or_default() += 1;
-            }
-        }
-        for t in &env.library.tags {
-            let state = self.tag_filter.get(&t.id).copied();
-            let (mark, color) = match state {
-                Some(true) => ("+", Color32::from_rgb(120, 200, 120)),
-                Some(false) => ("−", Color32::from_rgb(230, 110, 100)),
-                None => (" ", Color32::GRAY),
-            };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(mark).monospace().color(color));
-                ui.label(RichText::new(icons::DOT).color(crate::tags::color32(t.color)));
-                let r = ui
-                    .selectable_label(
-                        state.is_some(),
-                        format!("{} ({})", t.name, counts.get(&t.id).copied().unwrap_or(0)),
-                    )
-                    .on_hover_text("Щелчок: показывать с тегом → без тега → все");
-                if r.clicked() {
-                    match state {
-                        None => {
-                            self.tag_filter.insert(t.id, true);
-                        }
-                        Some(true) => {
-                            self.tag_filter.insert(t.id, false);
-                        }
-                        Some(false) => {
-                            self.tag_filter.remove(&t.id);
-                        }
-                    }
-                }
-                let (id, name, mut color) = (t.id, t.name.clone(), t.color);
-                r.context_menu(|ui| {
-                    if ui.button("Переименовать…").clicked() {
-                        self.tag_rename = Some((id, name.clone()));
-                        ui.close();
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Цвет");
-                        if ui.color_edit_button_srgb(&mut color).changed() {
-                            events.push(GalleryEvent::TagColor(id, color));
-                        }
-                    });
-                    if ui.button("Удалить тег").clicked() {
-                        self.tag_filter.remove(&id);
-                        events.push(GalleryEvent::DeleteTag(id));
-                        ui.close();
-                    }
-                });
-            });
-        }
-        if !env.library.lost.is_empty()
-            && ui
-                .link(
-                    RichText::new(format!("Потерянные теги ({})", env.library.lost.len()))
-                        .color(Color32::from_rgb(230, 170, 90)),
-                )
-                .clicked()
-        {
-            events.push(GalleryEvent::OpenLost);
-        }
-        if let Some((id, text)) = &mut self.tag_rename {
-            let mut done = None;
-            egui::Modal::new(egui::Id::new("tag_rename")).show(ui.ctx(), |ui| {
-                ui.heading("Переименовать тег");
-                let r = ui.text_edit_singleline(text);
-                r.request_focus();
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() || enter {
-                        done = Some(true);
-                    }
-                    if ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        done = Some(false);
-                    }
-                });
-            });
-            match done {
-                Some(true) => {
-                    if !text.trim().is_empty() {
-                        events.push(GalleryEvent::RenameTag(*id, text.trim().to_string()));
-                    }
-                    self.tag_rename = None;
-                }
-                Some(false) => self.tag_rename = None,
-                None => {}
-            }
-        }
-    }
-
-    fn folder_node(
-        &mut self,
-        ui: &mut egui::Ui,
-        env: &Env<'_>,
-        id: FolderId,
-        root: Option<&WatchedFolder>,
-        events: &mut Vec<GalleryEvent>,
-    ) {
-        let model = env.library;
-        let Some(folder) = model.folders.get(&id) else { return };
-        let name = if root.is_some() {
-            platform::display_path(&folder.path)
-        } else {
-            platform::display_name(&folder.path)
-        };
-        let count = model.count_recursive(id);
-        // Folders without pictures (documents only, empty) are not shown.
-        let children: Vec<FolderId> = model
-            .children
-            .get(&Some(id))
-            .map(|c| c.iter().copied().filter(|c| model.count_recursive(*c) > 0).collect())
-            .unwrap_or_default();
-        let selected = self.source == Source::Folder(id);
-        let label = format!("{name} ({count})");
-        let path = folder.path.clone();
-        if children.is_empty() {
-            let r = ui.selectable_label(selected, format!("   {label}"));
-            if r.clicked() {
-                self.go_to(Source::Folder(id));
-            }
-            self.folder_menu(&r, &path, root, events);
-            return;
-        }
-        let open = self.expanded.contains(&id) || root.is_some() && !self.expanded.contains(&-id);
-        let header_id = ui.make_persistent_id(("folder", id));
-        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), header_id, open);
-        let header = state.show_header(ui, |ui| {
-            let r = ui.selectable_label(selected, label);
-            if r.clicked() {
-                self.go_to(Source::Folder(id));
-            }
-            self.folder_menu(&r, &path, root, events);
-        });
-        header.body(|ui| {
-            for c in children {
-                self.folder_node(ui, env, c, None, events);
-            }
-        });
-        state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), header_id, open);
-        if state.is_open() {
-            self.expanded.insert(id);
-        } else {
-            self.expanded.remove(&id);
-        }
-    }
-
-    fn folder_menu(
-        &self,
-        r: &egui::Response,
-        path: &Path,
-        root: Option<&WatchedFolder>,
-        events: &mut Vec<GalleryEvent>,
-    ) {
-        if let Some(root) = root {
-            root_menu(r, root, events);
-            return;
-        }
-        let path = path.to_path_buf();
-        r.context_menu(|ui| {
-            if ui.button("Показать в файловом менеджере").clicked() {
-                let _ = platform::open_with_default(&path);
-                ui.close();
-            }
-            if ui.button("Исключить из библиотеки").clicked() {
-                events.push(GalleryEvent::Exclude(path.clone()));
-                ui.close();
-            }
-        });
-    }
-
     fn toolbar(&mut self, ui: &mut egui::Ui, env: &mut Env<'_>, events: &mut Vec<GalleryEvent>) {
+        let theme_bg = crate::style::theme_gallery_bg(ui.ctx(), env.settings);
         ui.horizontal(|ui| {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
@@ -902,7 +355,7 @@ impl Gallery {
                     ui.add(egui::Slider::new(&mut g.spacing, 0.0..=32.0).text("Отступы"));
                     ui.horizontal(|ui| {
                         ui.label("Фон");
-                        ui.color_edit_button_srgb(&mut g.background);
+                        crate::style::bg_picker(ui, &mut g.background, theme_bg);
                     });
                 });
             let _ = events;
@@ -1005,6 +458,7 @@ impl Gallery {
                 .as_ref()
                 .zip(pointer)
                 .map(|((start, _), p)| Rect::from_two_pos(*start, p));
+            let light_bg = crate::style::is_light(crate::style::gallery_bg(&ctx, env.settings));
             for row in layout.rows.iter().take(last).skip(first) {
                 match row.kind {
                     RowKind::Header(gi) => {
@@ -1018,11 +472,22 @@ impl Gallery {
                                 Align2::LEFT_CENTER,
                                 format!("{}   {}", g.title, g.len),
                                 FontId::proportional(15.0),
-                                Color32::from_gray(200),
+                                if light_bg {
+                                    Color32::from_gray(40)
+                                } else {
+                                    Color32::from_gray(200)
+                                },
                             );
                             painter.line_segment(
                                 [r.left_bottom() - vec2(0.0, 3.0), r.right_bottom() - vec2(0.0, 3.0)],
-                                Stroke::new(1.0, Color32::from_gray(55)),
+                                Stroke::new(
+                                    1.0,
+                                    if light_bg {
+                                        Color32::from_gray(205)
+                                    } else {
+                                        Color32::from_gray(55)
+                                    },
+                                ),
                             );
                         }
                     }
@@ -1036,8 +501,14 @@ impl Gallery {
                             let in_rubber = rubber_rect.is_some_and(|r| r.intersects(rect));
                             let selected = self.selection.contains(&id) || in_rubber;
                             let hovered = pointer.is_some_and(|p| rect.contains(p)) && self.rubber.is_none();
-                            let hover_t = ctx.animate_bool_with_time(ui.id().with(("hover", id)), hovered, 0.12);
-                            if let Some(r) = draw_cell(&painter, env, f, rect, selected, hover_t) {
+                            let hover_t = if crate::style::effects() {
+                                ctx.animate_bool_with_time(ui.id().with(("hover", id)), hovered, 0.12)
+                            } else if hovered {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            if let Some(r) = draw_cell(&painter, env, f, rect, selected, hover_t, light_bg) {
                                 self.cell_rects.insert(id, r);
                             }
                             // Tick to select without modifier keys: on hover, or on every
@@ -1238,12 +709,15 @@ impl Gallery {
                 open = Some(idx);
             }
             if let Some(idx) = context_target.or(self.anchor) {
-                let ids: Vec<FileId> = self.selected_in_order();
-                let paths: Vec<PathBuf> = ids
-                    .iter()
-                    .filter_map(|id| env.library.files.get(id).map(|f| f.path.clone()))
-                    .collect();
-                resp.context_menu(|ui| self.context_menu(ui, env, events, idx, &ids, &paths));
+                // The lists are built only while the menu is open.
+                resp.context_menu(|ui| {
+                    let ids: Vec<FileId> = self.selected_in_order();
+                    let paths: Vec<PathBuf> = ids
+                        .iter()
+                        .filter_map(|id| env.library.files.get(id).map(|f| f.path.clone()))
+                        .collect();
+                    self.context_menu(ui, env, events, idx, &ids, &paths)
+                });
             }
             if let Some(f) = pointer
                 .filter(|_| self.rubber.is_none())
@@ -1422,40 +896,41 @@ impl Gallery {
         }
     }
 
-    /// Buttons for the selected pictures in the status bar.
+    /// Buttons for the selected pictures in the status bar. The selection is turned into
+    /// lists only when a button is pressed (it can hold every picture of the library).
     fn selection_actions(&mut self, ui: &mut egui::Ui, env: &mut Env<'_>, events: &mut Vec<GalleryEvent>) {
-        let ids = self.selected_in_order();
-        let paths: Vec<PathBuf> = ids
-            .iter()
-            .filter_map(|id| env.library.files.get(id).map(|f| f.path.clone()))
-            .collect();
-        let n = ids.len();
+        enum Act {
+            Compare,
+            Basket,
+            Tags,
+            Rate(u8),
+            Move,
+            Trash,
+        }
+        let n = self.selection.len();
+        let small = |text: String| egui::Button::new(text).small();
+        let mut act = None;
         ui.separator();
+        let max = crate::compare::MAX_ITEMS;
         if ui
-            .add_enabled(
-                (2..=crate::compare::MAX_ITEMS).contains(&n),
-                egui::Button::new(format!("{} Сравнить", icons::COMPARE)).small(),
-            )
-            .on_hover_text(format!("Открыть сравнение (2–{} фото)", crate::compare::MAX_ITEMS))
-            .on_disabled_hover_text(format!("Сравнивать можно от 2 до {} фото", crate::compare::MAX_ITEMS))
+            .add_enabled((2..=max).contains(&n), small(format!("{} Сравнить", icons::COMPARE)))
+            .on_hover_text(format!("Открыть сравнение (2–{max} фото)"))
+            .on_disabled_hover_text(format!("Сравнивать можно от 2 до {max} фото"))
             .clicked()
         {
-            events.push(GalleryEvent::Compare(paths.clone()));
+            act = Some(Act::Compare);
         }
         if ui
-            .add(egui::Button::new(format!("{} К сравнению", icons::PLUS)).small())
+            .add(small(format!("{} К сравнению", icons::PLUS)))
             .on_hover_text("Добавить в корзину сравнения")
             .clicked()
         {
-            events.push(GalleryEvent::AddToBasket(paths.clone()));
+            act = Some(Act::Basket);
         }
-        if ui
-            .add(egui::Button::new(format!("{} Теги", icons::TAG)).small())
-            .clicked()
-        {
-            events.push(GalleryEvent::EditTags(ids.clone()));
+        if ui.add(small(format!("{} Теги", icons::TAG))).clicked() {
+            act = Some(Act::Tags);
         }
-        egui::containers::menu::MenuButton::from_button(egui::Button::new(icons::STAR).small()).ui(ui, |ui| {
+        egui::containers::menu::MenuButton::from_button(small(icons::STAR.to_string())).ui(ui, |ui| {
             for r in 0..=5u8 {
                 let label = if r == 0 {
                     "Без рейтинга".to_string()
@@ -1463,29 +938,38 @@ impl Gallery {
                     icons::STAR.repeat(r as usize)
                 };
                 if ui.button(label).clicked() {
-                    events.push(GalleryEvent::Rate(ids.clone(), r));
+                    act = Some(Act::Rate(r));
                 }
             }
         });
-        if ui
-            .add(egui::Button::new(format!("{} Переместить…", icons::FOLDER)).small())
-            .clicked()
-        {
-            events.push(GalleryEvent::MoveTo(paths.clone()));
+        if ui.add(small(format!("{} Переместить…", icons::FOLDER))).clicked() {
+            act = Some(Act::Move);
+        }
+        if ui.add(small(format!("{} Удалить", icons::TRASH))).clicked() {
+            act = Some(Act::Trash);
         }
         if ui
-            .add(egui::Button::new(format!("{} Удалить", icons::TRASH)).small())
-            .clicked()
-        {
-            events.push(GalleryEvent::Trash(paths));
-        }
-        if ui
-            .add(egui::Button::new(format!("{} Снять выделение", icons::CLOSE)).small())
+            .add(small(format!("{} Снять выделение", icons::CLOSE)))
             .on_hover_text("Esc")
             .clicked()
         {
             self.selection.clear();
         }
+        let Some(act) = act else { return };
+        let ids = self.selected_in_order();
+        let paths = || -> Vec<PathBuf> {
+            ids.iter()
+                .filter_map(|id| env.library.files.get(id).map(|f| f.path.clone()))
+                .collect()
+        };
+        events.push(match act {
+            Act::Compare => GalleryEvent::Compare(paths()),
+            Act::Basket => GalleryEvent::AddToBasket(paths()),
+            Act::Move => GalleryEvent::MoveTo(paths()),
+            Act::Trash => GalleryEvent::Trash(paths()),
+            Act::Tags => GalleryEvent::EditTags(ids),
+            Act::Rate(r) => GalleryEvent::Rate(ids, r),
+        });
     }
 
     fn keyboard(&mut self, ctx: &egui::Context, env: &mut Env<'_>, events: &mut Vec<GalleryEvent>) {
@@ -1616,37 +1100,6 @@ impl Gallery {
     }
 }
 
-fn root_menu(r: &egui::Response, root: &WatchedFolder, events: &mut Vec<GalleryEvent>) {
-    let root = root.clone();
-    r.context_menu(|ui| {
-        if ui.button("Пересканировать").clicked() {
-            events.push(GalleryEvent::Rescan);
-            ui.close();
-        }
-        if ui.button("Показать в файловом менеджере").clicked() {
-            let _ = platform::open_with_default(&root.path);
-            ui.close();
-        }
-        let mut rec = root.recursive;
-        if ui.checkbox(&mut rec, "С подпапками").changed() {
-            events.push(GalleryEvent::SetRecursive(root.path.clone(), rec));
-            ui.close();
-        }
-        if !root.excludes.is_empty() {
-            ui.menu_button("Исключения", |ui| {
-                for e in &root.excludes {
-                    ui.label(platform::display_path(e));
-                }
-            });
-        }
-        ui.separator();
-        if ui.button("Убрать из библиотеки").clicked() {
-            events.push(GalleryEvent::RemoveRoot(root.path.clone()));
-            ui.close();
-        }
-    });
-}
-
 fn sort_label(s: SortKey) -> &'static str {
     match s {
         SortKey::Name => "По имени",
@@ -1662,177 +1115,6 @@ fn group_label(g: Grouping) -> &'static str {
         Grouping::Date => "По месяцам",
         Grouping::None => "Без группировки",
     }
-}
-
-/// Lays out one line of text, cut with an ellipsis to `width`.
-fn elided(painter: &egui::Painter, text: &str, width: f32, color: Color32, size: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), color);
-    job.wrap = egui::text::TextWrapping {
-        max_width: width,
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    painter.layout_job(job)
-}
-
-/// Draws one cell; returns the screen rectangle of the picture, if it has one.
-/// The selection tick in the top-left corner of a cell.
-fn check_rect(cell: Rect) -> Rect {
-    Rect::from_min_size(cell.min + vec2(6.0, 6.0), vec2(22.0, 22.0))
-}
-
-fn draw_check(painter: &egui::Painter, r: Rect, selected: bool, hovered: bool, opacity: f32) {
-    let a = |v: u8| (v as f32 * opacity) as u8;
-    let c = r.center();
-    if selected {
-        painter.circle_filled(c, 10.0, Color32::from_rgba_unmultiplied(60, 130, 240, a(255)));
-    } else {
-        let fill = if hovered { 120 } else { 70 };
-        painter.circle_filled(c, 10.0, Color32::from_black_alpha(a(fill)));
-        painter.circle_stroke(c, 10.0, Stroke::new(1.5, Color32::from_white_alpha(a(220))));
-    }
-    if selected || hovered {
-        let stroke = Stroke::new(2.0, Color32::from_white_alpha(a(if selected { 255 } else { 150 })));
-        painter.line_segment([c + vec2(-4.5, 0.0), c + vec2(-1.5, 3.5)], stroke);
-        painter.line_segment([c + vec2(-1.5, 3.5), c + vec2(5.0, -3.5)], stroke);
-    }
-}
-
-fn draw_cell(
-    painter: &egui::Painter,
-    env: &mut Env<'_>,
-    f: &FileRec,
-    rect: Rect,
-    selected: bool,
-    hover: f32,
-) -> Option<Rect> {
-    let mut picture = None;
-    let g = &env.settings.gallery;
-    let img_rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
-    if selected {
-        painter.rect_filled(
-            rect.expand(2.0),
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(60, 120, 230, 90),
-        );
-    } else if hover > 0.0 {
-        painter.rect_filled(
-            rect.expand(2.0),
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 * hover) as u8),
-        );
-    }
-    let quarters = f.rotation % 4;
-    if let Some(t) = env.thumbs.get(&f.path) {
-        let tex_size = t.tex.size_vec2();
-        let rotated = if quarters % 2 == 1 {
-            vec2(tex_size.y, tex_size.x)
-        } else {
-            tex_size
-        };
-        let (dest, uv) = if g.square_thumbs {
-            // Fill the square, cropping the centre of the texture.
-            let side = tex_size.x.min(tex_size.y);
-            let uv = Rect::from_center_size(
-                pos2(0.5, 0.5),
-                vec2(side / tex_size.x.max(1.0), side / tex_size.y.max(1.0)),
-            );
-            (img_rect.shrink(2.0), uv)
-        } else {
-            // Bottom-aligned, so landscape pictures sit right above their captions.
-            let scale = (img_rect.width() - 4.0) / rotated.x.max(rotated.y).max(1.0);
-            let size = rotated * scale;
-            let min = pos2(img_rect.center().x - size.x / 2.0, img_rect.bottom() - 2.0 - size.y);
-            (
-                Rect::from_min_size(min, size),
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            )
-        };
-        let fade = t.fade();
-        if fade < 1.0 {
-            painter.ctx().request_repaint();
-        }
-        paint_quad_uv(
-            painter,
-            t.tex.id(),
-            dest,
-            uv,
-            quarters,
-            Color32::from_white_alpha((fade * 255.0) as u8),
-        );
-        picture = Some(dest);
-    } else if let Some(reason) = env.thumbs.failure(&f.path) {
-        painter.rect_filled(img_rect.shrink(6.0), 4.0, Color32::from_rgb(45, 32, 32));
-        painter.text(
-            img_rect.center() - vec2(0.0, 8.0),
-            Align2::CENTER_CENTER,
-            icons::WARNING,
-            FontId::proportional(22.0),
-            Color32::from_rgb(220, 140, 80),
-        );
-        let gal = elided(
-            painter,
-            reason,
-            img_rect.width() - 16.0,
-            Color32::from_rgb(220, 160, 140),
-            11.0,
-        );
-        painter.galley(
-            pos2(img_rect.center().x - gal.size().x / 2.0, img_rect.center().y + 12.0),
-            gal,
-            Color32::WHITE,
-        );
-    } else {
-        painter.rect_filled(img_rect.shrink(6.0), 4.0, Color32::from_gray(36));
-    }
-    if f.favorite {
-        painter.text(
-            img_rect.right_top() + vec2(-8.0, 8.0),
-            Align2::RIGHT_TOP,
-            icons::HEART,
-            FontId::proportional(14.0),
-            Color32::from_rgb(240, 90, 110),
-        );
-    }
-    if f.rating > 0 {
-        painter.text(
-            img_rect.left_bottom() + vec2(6.0, -6.0),
-            Align2::LEFT_BOTTOM,
-            icons::STAR.repeat(f.rating as usize),
-            FontId::proportional(12.0),
-            Color32::from_rgb(250, 200, 60),
-        );
-    }
-    let mut y = img_rect.bottom() + 2.0;
-    let w = rect.width();
-    let mut line = |text: &str, color: Color32| {
-        let gal = elided(painter, text, w, color, 12.0);
-        painter.galley(pos2(rect.center().x - gal.size().x / 2.0, y), gal, color);
-        y += CAPTION_LINE;
-    };
-    if g.show_name {
-        line(&f.name, Color32::from_gray(210));
-    }
-    if g.show_size {
-        line(
-            &format!("{}×{} · {}", f.width, f.height, human_size(f.size)),
-            Color32::GRAY,
-        );
-    }
-    if g.show_date {
-        let d = format_timestamp(file_date(f));
-        line(d.split(' ').next().unwrap_or(&d), Color32::GRAY);
-    }
-    if g.show_tags {
-        let names: Vec<&str> = f
-            .tags
-            .iter()
-            .filter_map(|t| env.library.tag(*t).map(|t| t.name.as_str()))
-            .collect();
-        line(&names.join(", "), Color32::from_rgb(140, 180, 230));
-    }
-    picture
 }
 
 #[cfg(test)]

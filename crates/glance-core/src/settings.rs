@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Current settings format version.
-pub const CURRENT_VERSION: u32 = 2;
+pub const CURRENT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,8 +52,76 @@ pub struct GeneralSettings {
     pub animations: bool,
     /// The first-run wizard was completed or skipped.
     pub first_run_done: bool,
+    /// Replaced by `theme` (read once by the migration to version 3).
+    #[serde(skip_serializing)]
     pub dark_theme: bool,
+    pub theme: Theme,
+    /// Selection and highlight colour.
+    pub accent: [u8; 3],
+    /// Size of the interface (text, buttons), 1 = normal.
+    pub ui_scale: f32,
+    /// No animations, fades, shadows or blur: the lightest drawing.
+    pub performance_mode: bool,
+    /// Lists and the gallery glide when scrolled with the wheel.
+    pub smooth_scroll: bool,
+    /// Window size and position at the last exit (normal, not maximized, geometry).
+    pub window: Option<WindowState>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl GeneralSettings {
+    /// Animations and other eye candy are on.
+    pub fn effects(&self) -> bool {
+        self.animations && !self.performance_mode
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Dark,
+    /// Pure black (OLED screens).
+    Black,
+    /// Dark blue-grey.
+    Graphite,
+    Light,
+    /// Follows the system light / dark setting.
+    System,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 5] = [Theme::Dark, Theme::Black, Theme::Graphite, Theme::Light, Theme::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Dark => "Тёмная",
+            Theme::Black => "Чёрная (OLED)",
+            Theme::Graphite => "Графит",
+            Theme::Light => "Светлая",
+            Theme::System => "Как в системе",
+        }
+    }
+}
+
+/// Accent colours offered in the settings.
+pub const ACCENTS: [(&str, [u8; 3]); 7] = [
+    ("Синий", [52, 110, 200]),
+    ("Голубой", [30, 150, 200]),
+    ("Бирюзовый", [20, 150, 130]),
+    ("Зелёный", [60, 150, 70]),
+    ("Оранжевый", [210, 120, 40]),
+    ("Розовый", [200, 70, 130]),
+    ("Фиолетовый", [130, 90, 200]),
+];
 
 impl Default for GeneralSettings {
     fn default() -> Self {
@@ -62,6 +130,12 @@ impl Default for GeneralSettings {
             animations: true,
             first_run_done: false,
             dark_theme: true,
+            theme: Theme::Dark,
+            accent: ACCENTS[0].1,
+            ui_scale: 1.0,
+            performance_mode: false,
+            smooth_scroll: true,
+            window: None,
         }
     }
 }
@@ -178,10 +252,17 @@ pub struct GallerySettings {
     pub show_date: bool,
     pub show_tags: bool,
     pub spacing: f32,
-    pub background: [u8; 3],
+    /// `None` follows the theme.
+    pub background: Option<[u8; 3]>,
     pub grouping: Grouping,
     pub sort: SortKey,
     pub sort_descending: bool,
+    /// Rounded corners of thumbnails.
+    pub rounded_thumbs: bool,
+    /// A soft shadow under thumbnails.
+    pub thumb_shadow: bool,
+    /// Thumbnails grow slightly under the pointer.
+    pub hover_zoom: bool,
 }
 
 impl Default for GallerySettings {
@@ -194,10 +275,13 @@ impl Default for GallerySettings {
             show_date: false,
             show_tags: false,
             spacing: 6.0,
-            background: [24, 24, 26],
+            background: None,
             grouping: Grouping::Folder,
             sort: SortKey::Name,
             sort_descending: false,
+            rounded_thumbs: true,
+            thumb_shadow: true,
+            hover_zoom: true,
         }
     }
 }
@@ -247,7 +331,7 @@ impl Default for ViewerSettings {
             show_info: false,
             open_fullscreen: true,
             translucent: false,
-            translucent_alpha: 200,
+            translucent_alpha: 160,
         }
     }
 }
@@ -465,6 +549,17 @@ impl Settings {
                 self.performance.thumb_px = PerformanceSettings::default().thumb_px;
             }
         }
+        if self.version < 3 {
+            // The light / dark switch became a theme; the stock gallery colour follows it.
+            self.general.theme = if self.general.dark_theme {
+                Theme::Dark
+            } else {
+                Theme::Light
+            };
+            if self.gallery.background == Some([24, 24, 26]) {
+                self.gallery.background = None;
+            }
+        }
         if self.version < 2 {
             use crate::bindings::{nav_back_triggers, nav_forward_triggers};
             // Side mouse buttons navigate like in a browser instead of flipping pictures.
@@ -507,6 +602,11 @@ impl Settings {
         p.preload_depth = p.preload_depth.min(10);
         p.thumb_px = p.thumb_px.clamp(96, 1024);
         p.memory_limit_mb = p.memory_limit_mb.clamp(32, 65_536);
+        let g = &mut self.general;
+        if !g.ui_scale.is_finite() {
+            g.ui_scale = 1.0;
+        }
+        g.ui_scale = g.ui_scale.clamp(0.7, 2.0);
         let e = &mut self.editor;
         e.undo_steps = e.undo_steps.clamp(1, 1000);
         e.jpeg_quality = e.jpeg_quality.clamp(1, 100);
@@ -606,6 +706,28 @@ mod tests {
         assert_eq!(s.performance.memory_limit_mb, 512);
         assert!(!s.controls.viewer[&Action::NextImage].contains(&forward));
         assert!(s.controls.viewer[&Action::NavForward].contains(&forward));
+    }
+
+    #[test]
+    fn light_theme_and_stock_background_migrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.toml");
+        std::fs::write(
+            &p,
+            "version = 2\n[general]\ndark_theme = false\n[gallery]\nbackground = [24, 24, 26]\n",
+        )
+        .unwrap();
+        let s = Settings::load(&p);
+        assert_eq!(s.general.theme, Theme::Light);
+        assert_eq!(s.gallery.background, None);
+        // A custom colour stays.
+        std::fs::write(&p, "version = 2\n[gallery]\nbackground = [1, 2, 3]\n").unwrap();
+        let s = Settings::load(&p);
+        assert_eq!(s.general.theme, Theme::Dark);
+        assert_eq!(s.gallery.background, Some([1, 2, 3]));
+        // Written files do not carry the old switch.
+        s.save(&p).unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("dark_theme"));
     }
 
     #[test]

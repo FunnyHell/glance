@@ -31,7 +31,11 @@ impl Toasts {
             // Fade in over the first 150 ms, out over the last 300 ms.
             let left = until.saturating_duration_since(now).as_secs_f32();
             let age = LIFETIME.as_secs_f32() - left;
-            let a = (age / 0.15).min(left / 0.3).clamp(0.0, 1.0);
+            let a = if crate::style::effects() {
+                (age / 0.15).min(left / 0.3).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             if a < 1.0 {
                 ctx.request_repaint();
             }

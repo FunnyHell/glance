@@ -27,6 +27,15 @@ use std::time::Instant;
 /// Byte budget for thumbnail textures.
 const THUMB_TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
 
+mod env;
+mod library;
+mod settings;
+mod system;
+
+pub use env::{Env, background};
+use env::{clipboard, wake_fn};
+use system::IntegrationJob;
+
 /// Messages from background tasks to the UI thread.
 pub enum AppMsg {
     Exif(PathBuf, Option<Box<ExifInfo>>),
@@ -36,6 +45,8 @@ pub enum AppMsg {
     TrashFailed(PathBuf, String),
     /// A file was moved to another folder by the app.
     Moved(PathBuf, PathBuf),
+    /// Pictures found in a folder the user wants to add (0 = nothing to show).
+    FolderCounted(PathBuf, u32),
 }
 
 /// Everything prepared before the window exists.
@@ -51,6 +62,8 @@ pub struct Boot {
     pub bench: Option<crate::bench::Bench>,
     /// Started early (in parallel with window creation) when no file was given.
     pub library: Option<Library>,
+    /// Start-up problems to show in a dialog.
+    pub problems: Vec<String>,
 }
 
 /// Binding maps per mode, rebuilt when settings change.
@@ -70,160 +83,6 @@ impl Bindings {
             editor: BindingMap::new(s.controls.profile(Mode::Editor)),
         }
     }
-}
-
-/// Shared resources handed to screens for one frame.
-pub struct Env<'a> {
-    pub loader: &'a Loader,
-    pub images: &'a mut ImageCache,
-    pub thumbs: &'a mut ThumbCache,
-    pub checker: &'a TextureHandle,
-    pub settings: &'a mut Settings,
-    pub bindings: &'a BindingMap,
-    pub msgs: &'a Sender<AppMsg>,
-    pub toasts: &'a mut Toasts,
-    pub clipboard: &'a mut Option<arboard::Clipboard>,
-    pub keep_thumbs: &'a HashSet<PathBuf>,
-    pub ctx_cell: &'a Arc<OnceLock<egui::Context>>,
-    pub library: &'a LibraryModel,
-    /// A modal dialog is open: screens must ignore their shortcuts.
-    pub modal: bool,
-    /// Where overwritten originals are backed up.
-    pub backup_dir: PathBuf,
-    /// The window is transparent: the viewer background may let the desktop through.
-    pub translucent: bool,
-}
-
-fn wake_fn(cell: &Arc<OnceLock<egui::Context>>) -> impl Fn() + Send + Sync + 'static {
-    let cell = Arc::clone(cell);
-    move || {
-        if let Some(c) = cell.get() {
-            c.request_repaint();
-        }
-    }
-}
-
-impl Env<'_> {
-    /// Long side of screen-sized previews, physical pixels.
-    pub fn display_side(&self, ctx: &egui::Context) -> u32 {
-        let ppp = ctx.pixels_per_point();
-        let monitor = ctx.input(|i| i.viewport().monitor_size).map(|s| s.x.max(s.y) * ppp);
-        let side = monitor.unwrap_or(2560.0).clamp(1024.0, 8192.0) as u32;
-        side.min(self.max_texture_side(ctx) as u32)
-    }
-
-    pub fn max_texture_side(&self, ctx: &egui::Context) -> usize {
-        ctx.input(|i| i.max_texture_side).clamp(2048, 16384)
-    }
-
-    pub fn keep_thumb(&self, path: &Path) -> bool {
-        self.keep_thumbs.contains(path)
-    }
-
-    pub fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(text);
-    }
-
-    pub fn request_exif(&self, path: PathBuf) {
-        let tx = self.msgs.clone();
-        let wake = wake_fn(self.ctx_cell);
-        let _ = std::thread::Builder::new().name("exif".into()).spawn(move || {
-            let info = glance_imaging::exif_info::read_info(&path).map(Box::new);
-            let _ = tx.send(AppMsg::Exif(path, info));
-            wake();
-        });
-    }
-
-    /// Extra rows for the information panel (tags, rating) supplied by the library.
-    pub fn file_extra_info(&self, path: &Path) -> Vec<(String, String)> {
-        let Some(f) = self.library.file_by_path(path) else {
-            return Vec::new();
-        };
-        let mut rows = Vec::new();
-        if f.rating > 0 {
-            rows.push(("Рейтинг".to_string(), crate::icons::STAR.repeat(f.rating as usize)));
-        }
-        if f.favorite {
-            rows.push(("Избранное".to_string(), crate::icons::HEART.to_string()));
-        }
-        let tags: Vec<&str> = f
-            .tags
-            .iter()
-            .filter_map(|t| self.library.tag(*t).map(|t| t.name.as_str()))
-            .collect();
-        if !tags.is_empty() {
-            rows.push(("Теги".to_string(), tags.join(", ")));
-        }
-        rows
-    }
-
-    pub fn rename_file(&mut self, from: &Path, to: &Path) -> Result<(), String> {
-        std::fs::rename(from, to).map_err(|e| format!("Не удалось переименовать: {e}"))
-    }
-
-    pub fn copy_image(&self, path: PathBuf) {
-        let tx = self.msgs.clone();
-        let wake = wake_fn(self.ctx_cell);
-        let _ = std::thread::Builder::new().name("copy-image".into()).spawn(move || {
-            let msg = match glance_imaging::decode::decode_still(&path, None) {
-                Ok(s) => AppMsg::ClipboardImage(s.image),
-                Err(e) => AppMsg::Toast(format!("Не удалось скопировать: {}", e.short_reason())),
-            };
-            let _ = tx.send(msg);
-            wake();
-        });
-    }
-
-    pub fn copy_text(&mut self, text: String) {
-        match clipboard(self.clipboard).map(|c| c.set_text(text)) {
-            Some(Ok(())) => self.toast("Путь скопирован"),
-            _ => self.toast("Буфер обмена недоступен"),
-        }
-    }
-
-    /// Moves files to the trash in the background.
-    pub fn trash_files(&self, paths: Vec<PathBuf>) {
-        let tx = self.msgs.clone();
-        let wake = wake_fn(self.ctx_cell);
-        let _ = std::thread::Builder::new().name("trash".into()).spawn(move || {
-            let n = paths.len();
-            let mut ok = 0;
-            for path in paths {
-                match platform::move_to_trash(&path) {
-                    Ok(()) => ok += 1,
-                    Err(e) => {
-                        let _ = tx.send(AppMsg::TrashFailed(path, e.to_string()));
-                    }
-                }
-            }
-            if ok > 0 {
-                let text = if n == 1 {
-                    "Файл перемещён в корзину".to_string()
-                } else {
-                    format!("В корзину перемещено файлов: {ok}")
-                };
-                let _ = tx.send(AppMsg::Toast(text));
-            }
-            wake();
-        });
-    }
-
-    pub fn trash_file(&self, path: PathBuf) {
-        self.trash_files(vec![path]);
-    }
-}
-
-fn clipboard(slot: &mut Option<arboard::Clipboard>) -> Option<&mut arboard::Clipboard> {
-    if slot.is_none() {
-        match arboard::Clipboard::new() {
-            Ok(c) => *slot = Some(c),
-            Err(e) => {
-                tracing::warn!("clipboard unavailable: {e}");
-                return None;
-            }
-        }
-    }
-    slot.as_mut()
 }
 
 /// Length of the open / close animation.
@@ -256,6 +115,21 @@ pub struct GlanceApp {
     started: Instant,
     /// The window was created transparent (translucent viewer background).
     translucent: bool,
+    /// Problems the user must see (not a toast that disappears unnoticed).
+    problems: Vec<String>,
+    /// Registration with the system, read in the background.
+    integration: Arc<std::sync::Mutex<Option<platform::IntegrationState>>>,
+    /// Native window handle (Windows title bar colour).
+    hwnd: Option<isize>,
+    /// Title bar currently dark.
+    dark_title: Option<bool>,
+    /// A folder being checked before it is added to the library.
+    counting: Option<PathBuf>,
+    /// A folder without pictures the user tried to add.
+    empty_folder: Option<PathBuf>,
+    /// Settings as last written to disk; changes are saved within a second.
+    saved_settings: Settings,
+    last_autosave: Instant,
     paths: AppPaths,
     settings: Settings,
     bindings: Bindings,
@@ -303,6 +177,10 @@ impl GlanceApp {
         if boot.bench.is_some() {
             println!("app_created_ms={:.1}", boot.started.elapsed().as_secs_f64() * 1000.0);
         }
+        tracing::debug!(
+            "startup: window ready at {:.1} ms",
+            boot.started.elapsed().as_secs_f64() * 1000.0
+        );
         crate::style::apply(&ctx, &boot.settings);
         let (msgs_tx, msgs_rx) = crossbeam_channel::unbounded();
         let budget = boot.settings.performance.memory_limit_bytes();
@@ -310,6 +188,14 @@ impl GlanceApp {
         let mut app = Self {
             started: boot.started,
             translucent: boot.settings.viewer.translucent,
+            problems: boot.problems,
+            integration: Arc::new(std::sync::Mutex::new(None)),
+            hwnd: None,
+            dark_title: None,
+            counting: None,
+            empty_folder: None,
+            saved_settings: boot.settings.clone(),
+            last_autosave: Instant::now(),
             bindings: Bindings::from_settings(&boot.settings),
             paths: boot.paths,
             loader: boot.loader,
@@ -348,6 +234,25 @@ impl GlanceApp {
             settings: boot.settings,
         };
         app.loader.set_max_texture_side(ctx.input(|i| i.max_texture_side));
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle()
+                && let RawWindowHandle::Win32(w) = h.as_raw()
+            {
+                app.hwnd = Some(w.hwnd.get());
+            }
+        }
+        if let Some(hwnd) = app.hwnd
+            && app.translucent
+            && !app.settings.general.performance_mode
+            && std::env::var_os("GLANCE_NO_BLUR").is_none()
+            && !platform::enable_backdrop_blur(hwnd)
+        {
+            tracing::warn!("background blur is not available");
+        }
+        if app.bench.is_none() {
+            app.run_integration(IntegrationJob::Refresh);
+        }
         // Backups of overwritten originals are kept for the configured number of days.
         let (backup_dir, days) = (app.paths.backup_dir(), app.settings.editor.backup_days);
         let _ = std::thread::Builder::new()
@@ -367,41 +272,6 @@ impl GlanceApp {
             app.wizard = Some(Wizard::new(&app.settings.library.folders));
         }
         app
-    }
-
-    fn start_library(&mut self) {
-        if self.library.is_some() {
-            return;
-        }
-        let wake = wake_fn(&self.ctx_cell);
-        match Library::start(
-            self.paths.db_file(),
-            self.settings.library.folders.clone(),
-            self.settings.library.watch_changes,
-            wake,
-        ) {
-            Ok(lib) => self.library = Some(lib),
-            Err(e) => self.toasts.push(format!("Библиотека недоступна: {e}")),
-        }
-    }
-
-    fn lib(&self, cmd: LibCmd) {
-        if let Some(l) = &self.library {
-            l.send(cmd);
-        }
-    }
-
-    fn save_settings(&mut self) {
-        if let Err(e) = self.settings.save(&self.paths.settings_file()) {
-            tracing::warn!("cannot save settings: {e}");
-            self.toasts.push(format!("Не удалось сохранить настройки: {e}"));
-        }
-    }
-
-    fn roots_changed(&mut self) {
-        self.save_settings();
-        self.start_library();
-        self.lib(LibCmd::SetRoots(self.settings.library.folders.clone()));
     }
 
     /// Opens a file directly (command line, second instance, drag and drop).
@@ -431,37 +301,6 @@ impl GlanceApp {
                 egui::UserAttentionType::Informational,
             ));
             ctx.request_repaint();
-        }
-    }
-
-    fn handle_library(&mut self) {
-        let Some(lib) = &self.library else { return };
-        let events: Vec<_> = lib.events().collect();
-        for ev in events {
-            if let glance_core::library::LibEvent::Changed { upserted, .. } = &ev {
-                // Changed files get fresh thumbnails.
-                for f in upserted {
-                    if self
-                        .model
-                        .files
-                        .get(&f.id)
-                        .is_some_and(|old| old.mtime != f.mtime || old.size != f.size)
-                    {
-                        self.thumbs.remove(&f.path);
-                        self.images.remove(&f.path);
-                    }
-                }
-            }
-            let loaded = matches!(ev, glance_core::library::LibEvent::Loaded { .. });
-            self.model.apply(ev);
-            if loaded && self.bench.is_some() {
-                println!("library_loaded_ms={:.1}", self.started.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
-        if self.model.watch_limit && !self.settings.library.watch_hint_shown {
-            self.settings.library.watch_hint_shown = true;
-            self.show_watch_hint = true;
-            self.save_settings();
         }
     }
 
@@ -545,6 +384,16 @@ impl GlanceApp {
                     }
                 }
                 AppMsg::Toast(t) => self.toasts.push(t),
+                AppMsg::FolderCounted(path, n) => {
+                    if self.counting.as_ref() == Some(&path) {
+                        self.counting = None;
+                        if n == 0 {
+                            self.empty_folder = Some(path);
+                        } else {
+                            self.add_library_folder(path, Some(n));
+                        }
+                    }
+                }
                 AppMsg::Moved(from, to) => {
                     self.thumbs.remove(&from);
                     self.images.remove(&from);
@@ -594,7 +443,7 @@ impl GlanceApp {
             self.images.retain_only(Some(p));
             self.gallery.selection = HashSet::from([f.id]);
             self.gallery.scroll_to = Some(f.id);
-            if let (true, Some(from)) = (self.settings.general.animations, v.last_image_rect) {
+            if let (true, Some(from)) = (self.settings.general.effects(), v.last_image_rect) {
                 self.open_anim = Some(OpenAnim {
                     opening: false,
                     path: p.to_path_buf(),
@@ -669,7 +518,7 @@ impl GlanceApp {
                         .collect();
                     let id = ids.get(index).copied();
                     let from = id.and_then(|id| self.gallery.cell_rects.get(&id).copied());
-                    if let (true, Some(from), Some(f)) = (self.settings.general.animations, from, files.get(index)) {
+                    if let (true, Some(from), Some(f)) = (self.settings.general.effects(), from, files.get(index)) {
                         // Start decoding now: the viewer itself is not drawn during the animation.
                         self.loader.request(
                             crate::loader::JobKey {
@@ -786,85 +635,6 @@ impl GlanceApp {
         }
     }
 
-    /// Runs `f` with the index id of `path`, or explains that the file is not in the library.
-    fn with_file(&mut self, path: &Path, f: impl FnOnce(&mut Self, glance_core::db::FileId)) {
-        match self.model.file_by_path(path).map(|r| r.id) {
-            Some(id) => f(self, id),
-            None => self
-                .toasts
-                .push("Теги и рейтинг доступны для файлов из отслеживаемых папок"),
-        }
-    }
-
-    /// Toggles quick tag `slot` (1..=9) on files: removed if all have it, added otherwise.
-    fn quick_tag(&mut self, ids: Vec<glance_core::db::FileId>, slot: usize) {
-        let name = self.settings.tags.quick_tags.get(slot - 1).cloned().unwrap_or_default();
-        if name.trim().is_empty() {
-            self.toasts
-                .push(format!("Быстрый тег Alt+{slot} не назначен (назначается в окне тегов)"));
-            return;
-        }
-        let key = glance_core::db::tag_key(&name);
-        let tag = self
-            .model
-            .tags
-            .iter()
-            .find(|t| glance_core::db::tag_key(&t.name) == key)
-            .map(|t| t.id);
-        let all_have = tag.is_some_and(|t| {
-            ids.iter()
-                .all(|id| self.model.files.get(id).is_some_and(|f| f.tags.contains(&t)))
-        });
-        match (tag, all_have) {
-            (Some(t), true) => {
-                self.lib(LibCmd::RemoveTag(ids, t));
-                self.toasts.push(format!("Тег «{name}» снят"));
-            }
-            _ => {
-                self.lib(LibCmd::AddTag(ids, name.clone()));
-                self.toasts.push(format!("Тег «{name}» добавлен"));
-            }
-        }
-    }
-
-    fn move_files_to(&self, paths: Vec<PathBuf>, dir: PathBuf) {
-        let tx = self.msgs_tx.clone();
-        let wake = wake_fn(&self.ctx_cell);
-        let _ = std::thread::Builder::new().name("move".into()).spawn(move || {
-            let mut moved = 0;
-            for from in paths {
-                let Some(name) = from.file_name() else { continue };
-                let to = dir.join(name);
-                if to.exists() {
-                    let _ = tx.send(AppMsg::Toast(format!(
-                        "{} уже есть в папке назначения",
-                        platform::display_name(&from)
-                    )));
-                    continue;
-                }
-                // Across drives `rename` fails: copy, then remove the original.
-                let res = std::fs::rename(&from, &to)
-                    .or_else(|_| std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from)));
-                match res {
-                    Ok(()) => {
-                        moved += 1;
-                        let _ = tx.send(AppMsg::Moved(from, to));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AppMsg::Toast(format!(
-                            "Не удалось переместить {}: {e}",
-                            platform::display_name(&from)
-                        )));
-                    }
-                }
-            }
-            if moved > 0 {
-                let _ = tx.send(AppMsg::Toast(format!("Перемещено файлов: {moved}")));
-            }
-            wake();
-        });
-    }
-
     /// Where the viewer will show the picture: fitted into the area between its bars.
     fn viewer_target_rect(&self, ctx: &egui::Context, path: &Path) -> Option<egui::Rect> {
         let dims = self
@@ -930,62 +700,6 @@ impl GlanceApp {
             self.open_anim = None;
         }
         ctx.request_repaint();
-    }
-
-    fn open_settings(&mut self) {
-        if self.settings_window.is_none() {
-            self.settings_window = Some(crate::settings_ui::SettingsWindow::default());
-        }
-    }
-
-    fn settings_window_ui(&mut self, ctx: &egui::Context) {
-        let Some(win) = &mut self.settings_window else { return };
-        let (events, open) = win.ui(ctx, &mut self.settings, &self.paths);
-        if !open {
-            self.settings_window = None;
-            self.settings = std::mem::take(&mut self.settings).sanitized();
-            self.save_settings();
-        }
-        for ev in events {
-            use crate::settings_ui::SettingsEvent as E;
-            match ev {
-                E::RootsChanged => self.roots_changed(),
-                E::AddRoot => self.picker = Some(FolderPicker::new("Добавить папку в библиотеку", None)),
-                E::Rescan => {
-                    self.start_library();
-                    self.lib(LibCmd::RescanAll);
-                }
-                E::BindingsChanged => {
-                    self.bindings = Bindings::from_settings(&self.settings);
-                    self.save_settings();
-                }
-                E::LimitsChanged => self.images.set_budget(self.settings.performance.memory_limit_bytes()),
-                E::ThemeChanged => crate::style::apply(ctx, &self.settings),
-                E::RegisterAssociations => self.register_associations(),
-            }
-        }
-    }
-
-    fn register_associations(&self) {
-        let tx = self.msgs_tx.clone();
-        let wake = wake_fn(&self.ctx_cell);
-        let _ = std::thread::Builder::new().name("associations".into()).spawn(move || {
-            use glance_imaging::formats::FileKind;
-            let mimes: Vec<&str> = FileKind::ALL.iter().map(|k| k.mime()).collect();
-            let exts: Vec<&str> = FileKind::ALL
-                .iter()
-                .flat_map(|k| k.extensions().iter().copied())
-                .collect();
-            let msg = match std::env::current_exe() {
-                Ok(exe) => match platform::register_file_associations(&exe, &mimes, &exts) {
-                    Ok(m) => m,
-                    Err(e) => format!("Не удалось зарегистрировать: {e}"),
-                },
-                Err(e) => format!("Не удалось определить путь программы: {e}"),
-            };
-            let _ = tx.send(AppMsg::Toast(msg));
-            wake();
-        });
     }
 
     fn open_editor(&mut self, path: PathBuf, from: Screen) {
@@ -1125,7 +839,8 @@ impl GlanceApp {
                 || self.tag_editor.is_some()
                 || self.show_lost
                 || self.show_watch_hint
-                || self.settings_window.as_ref().is_some_and(|w| w.capturing()),
+                // Typing in the settings must not trigger gallery shortcuts.
+                || self.settings_window.is_some(),
             backup_dir: self.paths.backup_dir(),
             translucent: self.translucent,
         }
@@ -1136,11 +851,23 @@ impl GlanceApp {
             match w.ui(ctx, &self.settings.library, &mut self.thumbs, &self.loader) {
                 WizardResult::Open => {}
                 WizardResult::Skipped => {
+                    if w.integrate {
+                        self.run_integration(IntegrationJob::Integrate(platform::IntegrationOptions {
+                            start_menu: true,
+                            desktop: false,
+                        }));
+                    }
                     self.wizard = None;
                     self.settings.general.first_run_done = true;
                     self.save_settings();
                 }
                 WizardResult::Done(folders) => {
+                    if w.integrate {
+                        self.run_integration(IntegrationJob::Integrate(platform::IntegrationOptions {
+                            start_menu: true,
+                            desktop: false,
+                        }));
+                    }
                     self.wizard = None;
                     self.settings.general.first_run_done = true;
                     let mut list = self.settings.library.folders.clone();
@@ -1167,14 +894,7 @@ impl GlanceApp {
                 }
                 PickerResult::Picked(path) => {
                     self.picker = None;
-                    let mut list = self.settings.library.folders.clone();
-                    if add_root(&mut list, WatchedFolder::new(path.clone())) {
-                        self.settings.library.folders = list;
-                        self.roots_changed();
-                    } else {
-                        self.toasts
-                            .push(format!("{} уже в библиотеке", platform::display_path(&path)));
-                    }
+                    self.check_and_add_folder(path);
                 }
             }
         }
@@ -1246,7 +966,7 @@ impl GlanceApp {
             return;
         };
         self.keep_thumbs = self.basket.iter().cloned().collect();
-        viewer.crossfade = self.settings.general.animations;
+        viewer.crossfade = self.settings.general.effects();
         let events = {
             let mut env = self.env_for(Mode::Viewer);
             viewer.ui(ui, &mut env)
@@ -1347,6 +1067,11 @@ impl eframe::App for GlanceApp {
         self.basket_ui(&ctx);
         self.settings_window_ui(&ctx);
         self.dialogs(&ctx);
+        self.empty_folder_ui(&ctx);
+        self.problems_ui(&ctx);
+        self.sync_title_bar(&ctx);
+        self.remember_window(&ctx);
+        self.autosave();
         self.update_title(&ctx);
         self.toasts.ui(&ctx);
     }

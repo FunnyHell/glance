@@ -47,11 +47,6 @@ impl FileKind {
         }
     }
 
-    /// Kinds that may contain several frames.
-    pub fn may_be_animated(self) -> bool {
-        matches!(self, FileKind::Gif | FileKind::WebP | FileKind::Png)
-    }
-
     pub fn mime(self) -> &'static str {
         match self {
             FileKind::Jpeg => "image/jpeg",

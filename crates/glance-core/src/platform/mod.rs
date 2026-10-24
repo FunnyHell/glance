@@ -140,6 +140,22 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
     trash::delete(path).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
+/// Shows a blocking error message box (Windows); elsewhere the message goes to stderr.
+pub fn show_error_box(title: &str, text: &str) {
+    imp::show_error_box(title, text)
+}
+
+/// Dark or light window title bar (Windows 10 2004+ / 11); no-op elsewhere.
+pub fn set_dark_title_bar(hwnd: isize, dark: bool) {
+    imp::set_dark_title_bar(hwnd, dark)
+}
+
+/// Blurs whatever is behind the transparent parts of a window (Windows 10/11).
+/// `hwnd` is the native window handle; returns false if the system cannot do it.
+pub fn enable_backdrop_blur(hwnd: isize) -> bool {
+    imp::enable_backdrop_blur(hwnd)
+}
+
 /// Opens the system file manager with the file selected (or its folder as a fallback).
 pub fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
     imp::reveal_in_file_manager(path)
@@ -150,10 +166,40 @@ pub fn open_with_default(target: &Path) -> std::io::Result<()> {
     imp::open_with_default(target)
 }
 
-/// Registers the application as a handler for the given image MIME types / extensions
-/// for the current user. Returns a message to show to the user.
-pub fn register_file_associations(exe: &Path, mimes: &[&str], extensions: &[&str]) -> std::io::Result<String> {
-    imp::register_file_associations(exe, mimes, extensions)
+/// What to set up besides the file associations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IntegrationOptions {
+    pub start_menu: bool,
+    pub desktop: bool,
+}
+
+/// What is set up now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntegrationState {
+    /// The program registered for "Open with" (may differ from the running one if moved).
+    pub registered_exe: Option<PathBuf>,
+    pub start_menu: bool,
+    pub desktop: bool,
+}
+
+/// Registers the program with the system: "Open with", default-apps entry, Start menu
+/// shortcut (Windows) / `.desktop` entry (Linux). Per user, no administrator rights.
+pub fn integrate(exe: &Path, mimes: &[&str], extensions: &[&str], opts: IntegrationOptions) -> std::io::Result<()> {
+    imp::integrate(exe, mimes, extensions, opts)
+}
+
+/// Undoes [`integrate`].
+pub fn remove_integration(extensions: &[&str]) -> std::io::Result<()> {
+    imp::remove_integration(extensions)
+}
+
+pub fn integration_state() -> IntegrationState {
+    imp::integration_state()
+}
+
+/// Lets the user make Glance the default viewer (Windows only allows that in Settings).
+pub fn open_default_apps_settings() -> std::io::Result<()> {
+    imp::open_default_apps_settings()
 }
 
 /// Text explaining how to raise the inotify watch limit; `None` where not applicable.

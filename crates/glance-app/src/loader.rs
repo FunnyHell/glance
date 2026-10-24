@@ -251,18 +251,21 @@ fn run_one(shared: &Shared) {
 pub const SMALL_LEVEL: u32 = 512;
 
 fn execute(key: &JobKey, thumb_fn: &ThumbFn, max_tex: u32) -> Result<Payload, String> {
-    use glance_imaging::decode::{content_kind, decode_still};
+    use glance_imaging::decode::{decode_still, decode_still_with_kind};
     use glance_imaging::resize::{ResizeQuality, downscale_to_fit};
     match &key.kind {
         JobKind::Display { max_side } => {
-            let animated = content_kind(&key.path).map_err(|e| e.short_reason())? == ContentKind::Animated;
-            let StillImage {
-                image,
-                full_width,
-                full_height,
-                reduced,
-                has_alpha,
-            } = decode_still(&key.path, Some(*max_side)).map_err(|e| e.short_reason())?;
+            let (
+                StillImage {
+                    image,
+                    full_width,
+                    full_height,
+                    reduced,
+                    has_alpha,
+                },
+                kind,
+            ) = decode_still_with_kind(&key.path, Some(*max_side)).map_err(|e| e.short_reason())?;
+            let animated = kind == ContentKind::Animated;
             let mut levels = Vec::with_capacity(2);
             levels.push(PreparedLevel::from_rgba(&image, max_tex));
             if image.width.max(image.height) > SMALL_LEVEL * 2 {

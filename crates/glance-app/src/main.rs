@@ -107,6 +107,8 @@ fn main() -> ExitCode {
         Err(e) => {
             tracing::error!("{e:#}");
             eprintln!("Glance: {e:#}");
+            // Without a console nobody would see the message otherwise.
+            platform::show_error_box("Glance не запустился", &format!("{e:#}"));
             ExitCode::FAILURE
         }
     }
@@ -115,11 +117,24 @@ fn main() -> ExitCode {
 fn run(started: Instant) -> anyhow::Result<()> {
     let args = parse_args();
     let paths = AppPaths::detect().context("cannot determine application folders")?;
+    // Shown in a dialog once the window is up.
+    let mut problems = Vec::new();
+    if let Some(dir) = &paths.portable_unwritable {
+        problems.push(format!(
+            "Рядом с программой лежит portable.txt, но в папку {} нельзя записывать (например, это Program Files). \
+             Настройки и библиотека хранятся в {}. Чтобы держать всё рядом с программой, перенесите её в обычную папку.",
+            platform::display_path(dir),
+            paths.describe()
+        ));
+    }
     if let Err(e) = paths.ensure() {
         eprintln!("Glance: {e}");
+        problems.push(format!("Не удалось создать папку данных: {e}"));
     }
     logging::init(&paths);
+    let stage = |name: &str| tracing::debug!("startup: {name} at {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
     let settings = Settings::load(&paths.settings_file());
+    stage("settings loaded");
 
     let single = settings.general.single_instance && !args.new_instance;
     if single && !args.fallback {
@@ -131,6 +146,7 @@ fn run(started: Instant) -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    stage("single-instance check done");
     let chain = backend_chain(
         args.renderer,
         settings.performance.gpu_backend,
@@ -161,6 +177,7 @@ fn run(started: Instant) -> anyhow::Result<()> {
         );
     }
 
+    stage("decoders started");
     let (ipc_tx, ipc_rx) = crossbeam_channel::unbounded();
     let instance = if single {
         let wake = wake.clone();
@@ -189,6 +206,7 @@ fn run(started: Instant) -> anyhow::Result<()> {
             Ok(l) => Some(l),
             Err(e) => {
                 tracing::warn!("library not started: {e}");
+                problems.push(format!("Библиотека недоступна: {e}"));
                 None
             }
         }
@@ -207,8 +225,10 @@ fn run(started: Instant) -> anyhow::Result<()> {
         ctx_cell,
         bench: args.bench.map(|k| bench::Bench::new(k, started)),
         library,
+        problems,
     })));
 
+    stage("creating the window");
     let current = chain[0];
     match run_with(current, Arc::clone(&boot)) {
         Ok(()) => Ok(()),
@@ -291,11 +311,12 @@ fn restart_with(args: &Args, backend: GpuBackend) -> anyhow::Result<()> {
 /// wgpu over OpenGL starts about twice as fast as Vulkan or DX12 and uses the least memory,
 /// so `Auto` tries it first; eframe's own OpenGL renderer is the last resort.
 ///
-/// A transparent window (translucent viewer background) needs a surface with alpha: on
-/// Windows only Vulkan and eframe's OpenGL renderer offer one, so they go first then.
+/// A transparent window (translucent viewer background) needs real per-pixel alpha: on
+/// Windows only eframe's OpenGL renderer delivers it (wgpu surfaces are composed over an
+/// opaque backing even when they report alpha), so it goes first then.
 fn backend_chain(cli: Option<GpuBackend>, setting: GpuBackend, translucent: bool) -> Vec<GpuBackend> {
     const AUTO: [GpuBackend; 4] = [GpuBackend::Gl, GpuBackend::Vulkan, GpuBackend::Dx12, GpuBackend::Glow];
-    const TRANSLUCENT: [GpuBackend; 4] = [GpuBackend::Vulkan, GpuBackend::Glow, GpuBackend::Gl, GpuBackend::Dx12];
+    const TRANSLUCENT: [GpuBackend; 4] = [GpuBackend::Glow, GpuBackend::Gl, GpuBackend::Vulkan, GpuBackend::Dx12];
     let start = cli.unwrap_or(setting);
     if start == GpuBackend::Auto {
         return if translucent && cfg!(windows) {
@@ -326,11 +347,14 @@ fn app_icon() -> egui::IconData {
 }
 
 fn run_with(backend: GpuBackend, boot: Arc<Mutex<Option<Boot>>>) -> eframe::Result<()> {
-    let translucent = boot
+    let (translucent, window) = boot
         .lock()
         .ok()
-        .and_then(|b| b.as_ref().map(|b| b.settings.viewer.translucent))
-        .unwrap_or(false);
+        .and_then(|b| {
+            b.as_ref()
+                .map(|b| (b.settings.viewer.translucent, b.settings.general.window))
+        })
+        .unwrap_or((false, None));
     let mut wgpu_options = eframe::WgpuConfiguration::default();
     let wgpu_backends = match backend {
         GpuBackend::Glow => None,
@@ -348,17 +372,27 @@ fn run_with(backend: GpuBackend, boot: Arc<Mutex<Option<Boot>>>) -> eframe::Resu
             eframe::Renderer::Wgpu
         }
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Glance")
+        .with_app_id("glance")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([480.0, 320.0])
+        .with_drag_and_drop(true)
+        .with_transparent(translucent)
+        .with_icon(app_icon());
+    // The window comes back where it was (a position far off any screen is ignored).
+    if let Some(w) = window.filter(|w| w.width >= 480.0 && w.height >= 320.0) {
+        viewport = viewport
+            .with_inner_size([w.width, w.height])
+            .with_maximized(w.maximized);
+        if (-100.0..10_000.0).contains(&w.x) && (-20.0..10_000.0).contains(&w.y) {
+            viewport = viewport.with_position([w.x, w.y]);
+        }
+    }
     let options = eframe::NativeOptions {
         renderer,
         wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Glance")
-            .with_app_id("glance")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([480.0, 320.0])
-            .with_drag_and_drop(true)
-            .with_transparent(translucent)
-            .with_icon(app_icon()),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -391,7 +425,7 @@ mod tests {
         );
         assert_eq!(backend_chain(None, GpuBackend::Glow, false), vec![GpuBackend::Glow]);
         if cfg!(windows) {
-            assert_eq!(backend_chain(None, GpuBackend::Auto, true)[0], GpuBackend::Vulkan);
+            assert_eq!(backend_chain(None, GpuBackend::Auto, true)[0], GpuBackend::Glow);
         }
     }
 

@@ -1,6 +1,6 @@
 //! Listing the images of a single folder (used by the viewer's filmstrip).
 
-use crate::natsort::natural_cmp;
+use crate::natsort::natural_key;
 use crate::settings::SortKey;
 use glance_imaging::formats::{FileKind, kind_from_path};
 use std::path::{Path, PathBuf};
@@ -79,19 +79,16 @@ pub fn list_folder_images(dir: &Path) -> std::io::Result<Vec<FileEntry>> {
 
 /// Sorts entries. `Taken` falls back to the modification time here (no EXIF in this list).
 pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, descending: bool) {
-    match key {
-        SortKey::Name => entries.sort_by(|a, b| natural_cmp(&a.name_lossy(), &b.name_lossy())),
-        SortKey::Modified | SortKey::Taken => entries.sort_by(|a, b| {
-            a.modified
-                .cmp(&b.modified)
-                .then_with(|| natural_cmp(&a.name_lossy(), &b.name_lossy()))
-        }),
-        SortKey::Size => entries.sort_by(|a, b| {
-            a.size
-                .cmp(&b.size)
-                .then_with(|| natural_cmp(&a.name_lossy(), &b.name_lossy()))
-        }),
-    }
+    // The natural name key is built once per file, not twice per comparison.
+    let primary = |e: &FileEntry| match key {
+        SortKey::Name => 0,
+        SortKey::Modified | SortKey::Taken => e.modified,
+        SortKey::Size => e.size as i64,
+    };
+    entries.sort_by_cached_key(|e| {
+        let name = e.name_lossy();
+        (primary(e), natural_key(&name), name.into_owned())
+    });
     if descending {
         entries.reverse();
     }

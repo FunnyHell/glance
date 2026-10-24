@@ -385,7 +385,7 @@ impl Compare {
         }
         if resp.double_clicked() {
             let v = &mut self.panes[i].view;
-            v.zoom_to_fit(image, viewport, now, env.settings.general.animations);
+            v.zoom_to_fit(image, viewport, now, env.settings.general.effects());
         }
         if resp.hovered() {
             let triggers = input::collect(&ctx, &mut self.wheel, true);
@@ -400,7 +400,7 @@ impl Compare {
                     };
                     self.panes[i]
                         .view
-                        .zoom_by(f, anchor, viewport, now, env.settings.general.animations);
+                        .zoom_by(f, anchor, viewport, now, env.settings.general.effects());
                 }
             }
         }
@@ -488,7 +488,7 @@ impl Compare {
         if resp.double_clicked() {
             self.panes[0]
                 .view
-                .zoom_to_fit(ia, viewport, now, env.settings.general.animations);
+                .zoom_to_fit(ia, viewport, now, env.settings.general.effects());
         }
         if resp.hovered() {
             let triggers = input::collect(&ctx, &mut self.wheel, true);
@@ -503,7 +503,7 @@ impl Compare {
                     };
                     self.panes[0]
                         .view
-                        .zoom_by(f, anchor, viewport, now, env.settings.general.animations);
+                        .zoom_by(f, anchor, viewport, now, env.settings.general.effects());
                 }
             }
         }
@@ -791,7 +791,7 @@ impl Compare {
             return;
         }
         let now = ctx.input(|i| i.time);
-        let animate = env.settings.general.animations;
+        let animate = env.settings.general.effects();
         for (action, _) in input::actions_for(&input::collect_keys(ctx), env.bindings) {
             let leader = self.leader.min(self.panes.len().saturating_sub(1));
             let Some(vp) = self.viewport_of(leader) else { continue };

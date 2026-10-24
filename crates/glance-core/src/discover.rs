@@ -290,6 +290,24 @@ mod tests {
     }
 
     #[test]
+    fn documents_and_icons_are_not_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manual.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.path().join("app.ico"), [0u8; 4000]).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join("notes.txt"), b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(count_images(dir.path(), &opts(), &cancel, 1000), 0);
+        // A real picture deeper down is found.
+        let img = glance_imaging::Rgba::filled(400, 300, [10, 20, 30, 255]);
+        let png = glance_imaging::thumb::encode_png(&img).unwrap();
+        let mut big = png.clone();
+        big.resize(png.len().max(20_000), 0);
+        std::fs::write(dir.path().join("sub").join("photo.png"), &big).unwrap();
+        assert_eq!(count_images(dir.path(), &opts(), &cancel, 1000), 1);
+    }
+
+    #[test]
     fn junk_names() {
         assert!(is_junk_dir_name("node_modules"));
         assert!(is_junk_dir_name("SteamApps"));

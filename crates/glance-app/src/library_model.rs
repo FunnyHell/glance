@@ -16,6 +16,8 @@ pub struct LibraryModel {
     pub files: HashMap<FileId, FileRec>,
     /// Files per folder.
     pub by_folder: HashMap<FolderId, Vec<FileId>>,
+    /// Files per folder including subfolders (the tree asks for it every frame).
+    recursive: HashMap<FolderId, usize>,
     by_path: HashMap<Vec<u8>, FileId>,
     pub tags: Vec<TagRec>,
     pub lost: Vec<LostFile>,
@@ -28,7 +30,21 @@ pub struct LibraryModel {
 }
 
 impl LibraryModel {
-    pub fn apply(&mut self, ev: LibEvent) {
+    /// Applies several events; the derived indexes are rebuilt once at the end (a scan
+    /// delivers many small batches per frame).
+    pub fn apply_batch(&mut self, events: impl IntoIterator<Item = LibEvent>) {
+        let mut reindex = false;
+        for ev in events {
+            reindex |= matches!(ev, LibEvent::Loaded { .. } | LibEvent::Changed { .. });
+            self.apply_one(ev);
+        }
+        if reindex {
+            self.rebuild_by_folder();
+            self.rebuild_counts();
+        }
+    }
+
+    fn apply_one(&mut self, ev: LibEvent) {
         match ev {
             LibEvent::Loaded { folders, files, tags } => {
                 self.files.clear();
@@ -39,7 +55,6 @@ impl LibraryModel {
                 self.set_folders(folders);
                 self.tags = tags;
                 self.loaded = true;
-                self.rebuild_by_folder();
             }
             LibEvent::Changed {
                 upserted,
@@ -61,7 +76,6 @@ impl LibraryModel {
                 if let Some(folders) = folders {
                     self.set_folders(folders);
                 }
-                self.rebuild_by_folder();
             }
             LibEvent::Tags(tags) => self.tags = tags,
             LibEvent::Lost(lost) => self.lost = lost,
@@ -74,6 +88,11 @@ impl LibraryModel {
             }
             LibEvent::ScanFinished(_) => {}
             LibEvent::WatchLimit => self.watch_limit = true,
+            LibEvent::RootsRecovered(_) => {}
+            LibEvent::Unavailable(e) => {
+                tracing::warn!("library unavailable: {e}");
+                self.last_error = Some(e);
+            }
             LibEvent::Error(e) => {
                 tracing::warn!("library: {e}");
                 self.last_error = Some(e);
@@ -107,6 +126,27 @@ impl LibraryModel {
         }
     }
 
+    /// Sums the file counts bottom-up in one walk over the tree.
+    fn rebuild_counts(&mut self) {
+        self.recursive.clear();
+        // Depth-first order; children are summed into their parents in reverse.
+        let mut order = Vec::with_capacity(self.folders.len());
+        let mut stack: Vec<FolderId> = self.children.get(&None).cloned().unwrap_or_default();
+        while let Some(id) = stack.pop() {
+            order.push(id);
+            if let Some(c) = self.children.get(&Some(id)) {
+                stack.extend_from_slice(c);
+            }
+        }
+        for &id in order.iter().rev() {
+            let own = self.by_folder.get(&id).map_or(0, Vec::len);
+            let below: usize = self.children.get(&Some(id)).map_or(0, |c| {
+                c.iter().map(|k| self.recursive.get(k).copied().unwrap_or(0)).sum()
+            });
+            self.recursive.insert(id, own + below);
+        }
+    }
+
     pub fn folder_name(&self, id: FolderId) -> String {
         self.folders
             .get(&id)
@@ -135,10 +175,7 @@ impl LibraryModel {
 
     /// Number of files in a folder including subfolders.
     pub fn count_recursive(&self, id: FolderId) -> usize {
-        self.subtree(id)
-            .iter()
-            .map(|f| self.by_folder.get(f).map_or(0, Vec::len))
-            .sum()
+        self.recursive.get(&id).copied().unwrap_or(0)
     }
 
     pub fn tag(&self, id: TagId) -> Option<&TagRec> {
@@ -157,4 +194,57 @@ pub fn entries(model: &LibraryModel, ids: &[FileId]) -> Vec<FileEntry> {
             kind: f.kind,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(id: FolderId, parent: Option<FolderId>) -> FolderRec {
+        FolderRec {
+            id,
+            path: PathBuf::from(format!("/f{id}")),
+            parent,
+        }
+    }
+
+    fn file(id: FileId, folder: FolderId) -> FileRec {
+        FileRec {
+            id,
+            folder,
+            path: PathBuf::from(format!("/f{folder}/{id}.jpg")),
+            name: format!("{id}.jpg"),
+            size: 1,
+            mtime: 0,
+            width: 1,
+            height: 1,
+            taken: None,
+            kind: glance_imaging::formats::FileKind::Jpeg,
+            rating: 0,
+            favorite: false,
+            rotation: 0,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recursive_counts_add_up() {
+        let mut m = LibraryModel::default();
+        m.apply_batch([LibEvent::Loaded {
+            // 1 ─ 2 ─ 3, and 4 on its own.
+            folders: vec![folder(1, None), folder(2, Some(1)), folder(3, Some(2)), folder(4, None)],
+            files: vec![file(10, 1), file(11, 2), file(12, 3), file(13, 3), file(14, 4)],
+            tags: Vec::new(),
+        }]);
+        assert_eq!(m.count_recursive(1), 4);
+        assert_eq!(m.count_recursive(2), 3);
+        assert_eq!(m.count_recursive(3), 2);
+        assert_eq!(m.count_recursive(4), 1);
+        m.apply_batch([LibEvent::Changed {
+            upserted: Vec::new(),
+            removed: vec![12],
+            folders: None,
+        }]);
+        assert_eq!(m.count_recursive(1), 3);
+    }
 }

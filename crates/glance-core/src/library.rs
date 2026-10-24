@@ -74,6 +74,11 @@ pub enum LibEvent {
     ScanFinished(ScanStats),
     /// The OS watch limit was hit: changes are picked up only on rescans.
     WatchLimit,
+    /// Started without watched folders although the index has some (settings lost or
+    /// reset): these index roots are kept and watched instead of being wiped.
+    RootsRecovered(Vec<WatchedFolder>),
+    /// The index cannot be opened at all.
+    Unavailable(String),
     Error(String),
 }
 
@@ -128,11 +133,6 @@ impl Library {
     pub fn events(&self) -> impl Iterator<Item = LibEvent> + '_ {
         self.rx.try_iter()
     }
-
-    /// Interrupts a running scan (it continues on the next rescan).
-    pub fn cancel_scan(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 impl Drop for Library {
@@ -169,10 +169,28 @@ impl Worker {
         let mut db = match Db::open(&self.db_path) {
             Ok(db) => db,
             Err(e) => {
-                self.emit(LibEvent::Error(format!("cannot open the index: {e}")));
+                self.emit(LibEvent::Unavailable(format!("{}: {e}", self.db_path.display())));
                 return;
             }
         };
+        if self.roots.is_empty() {
+            // Pruning to an empty list would drop every rating and tag in the index.
+            let recovered: Vec<WatchedFolder> = db
+                .folders()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f.parent.is_none())
+                .map(|f| WatchedFolder::new(f.path))
+                .collect();
+            if !recovered.is_empty() {
+                tracing::warn!(
+                    "no watched folders in the settings; keeping {} from the index",
+                    recovered.len()
+                );
+                self.roots = recovered.clone();
+                self.emit(LibEvent::RootsRecovered(recovered));
+            }
+        }
         match load_all(&db) {
             Ok(ev) => self.emit(ev),
             Err(e) => self.emit(LibEvent::Error(e.to_string())),
@@ -625,6 +643,40 @@ mod tests {
         let lib = Library::start(db, vec![WatchedFolder::new(photos)], false, || {}).unwrap();
         assert!(wait_for(&lib, |e| matches!(e, LibEvent::ScanFinished(s)
             if s.added == 0 && s.updated == 0 && s.removed == 0 && s.files == 2)));
+    }
+
+    #[test]
+    fn lost_settings_do_not_wipe_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        png(&photos.join("a.png"));
+        let db = dir.path().join("index.db");
+        let lib = Library::start(db.clone(), vec![WatchedFolder::new(photos.clone())], false, || {}).unwrap();
+        assert!(wait_for(&lib, |e| matches!(e, LibEvent::ScanFinished(_))));
+        let id = Db::open(&db)
+            .unwrap()
+            .file_by_path(&photos.join("a.png"))
+            .unwrap()
+            .unwrap()
+            .id;
+        lib.send(LibCmd::SetRating(vec![id], 5));
+        assert!(wait_for(&lib, |e| matches!(e, LibEvent::Changed { upserted, .. }
+            if upserted.iter().any(|f| f.id == id && f.rating == 5))));
+        drop(lib);
+
+        // Started with an empty folder list (settings lost): the index roots come back.
+        let lib = Library::start(db.clone(), Vec::new(), false, || {}).unwrap();
+        assert!(wait_for(&lib, |e| matches!(e, LibEvent::RootsRecovered(r)
+            if r.len() == 1 && platform::paths_equal(&r[0].path, &photos))));
+        assert!(wait_for(&lib, |e| matches!(e, LibEvent::ScanFinished(_))));
+        drop(lib);
+        let rec = Db::open(&db)
+            .unwrap()
+            .file_by_path(&photos.join("a.png"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.rating, 5);
     }
 
     #[test]

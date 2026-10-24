@@ -40,46 +40,59 @@ fn open_buffered(path: &Path) -> Result<BufReader<File>> {
     Ok(BufReader::with_capacity(256 * 1024, file))
 }
 
-/// Detects the real format by content, falling back to the extension.
-pub fn detect_format(path: &Path) -> Result<ImageFormat> {
-    let reader = ImageReader::new(open_buffered(path)?)
-        .with_guessed_format()
-        .map_err(|e| ImagingError::io(path, e))?;
-    if let Some(f) = reader.format() {
-        return Ok(f);
-    }
-    kind_from_path(path)
-        .map(FileKind::image_format)
-        .ok_or_else(|| ImagingError::Unsupported(path.display().to_string()))
-}
-
-fn reader_for(path: &Path) -> Result<ImageReader<BufReader<File>>> {
-    let format = detect_format(path)?;
-    let mut reader = ImageReader::with_format(open_buffered(path)?, format);
+fn limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_ALLOC);
-    reader.limits(limits);
+    limits
+}
+
+/// Opens the file once and detects the real format by content (the extension is the
+/// fallback). The reader is positioned at the start of the file.
+fn reader_for(path: &Path) -> Result<ImageReader<BufReader<File>>> {
+    let mut reader = ImageReader::new(open_buffered(path)?)
+        .with_guessed_format()
+        .map_err(|e| ImagingError::io(path, e))?;
+    if reader.format().is_none() {
+        let format = kind_from_path(path)
+            .map(FileKind::image_format)
+            .ok_or_else(|| ImagingError::Unsupported(path.display().to_string()))?;
+        reader.set_format(format);
+    }
+    reader.limits(limits());
     Ok(reader)
+}
+
+/// Detects the real format by content, falling back to the extension.
+pub fn detect_format(path: &Path) -> Result<ImageFormat> {
+    reader_for(path)?
+        .format()
+        .ok_or_else(|| ImagingError::Unsupported(path.display().to_string()))
 }
 
 /// Checks whether the file is an animation. Reads only headers.
 pub fn content_kind(path: &Path) -> Result<ContentKind> {
-    let format = detect_format(path)?;
-    let animated = match format {
-        ImageFormat::Gif => true,
-        ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(open_buffered(path)?)
-            .map(|d| d.has_animation())
-            .unwrap_or(false),
-        ImageFormat::Png => image::codecs::png::PngDecoder::new(open_buffered(path)?)
+    let reader = reader_for(path)?;
+    let format = reader.format();
+    let mut file = reader.into_inner();
+    Ok(match format {
+        Some(ImageFormat::Gif) => ContentKind::Animated,
+        Some(ImageFormat::WebP) => image::codecs::webp::WebPDecoder::new(&mut file)
+            .map(|d| kind(d.has_animation()))
+            .unwrap_or(ContentKind::Still),
+        Some(ImageFormat::Png) => image::codecs::png::PngDecoder::new(&mut file)
             .and_then(|d| d.is_apng())
-            .unwrap_or(false),
-        _ => false,
-    };
-    Ok(if animated {
+            .map(kind)
+            .unwrap_or(ContentKind::Still),
+        _ => ContentKind::Still,
+    })
+}
+
+fn kind(animated: bool) -> ContentKind {
+    if animated {
         ContentKind::Animated
     } else {
         ContentKind::Still
-    })
+    }
 }
 
 /// Oriented dimensions from headers only (no pixel decoding).
@@ -186,24 +199,64 @@ fn swaps(o: image::metadata::Orientation) -> bool {
 /// With `max_side`, images larger than that on the long side are downscaled right after
 /// decoding, and the full-resolution buffer is dropped.
 pub fn decode_still(path: &Path, max_side: Option<u32>) -> Result<StillImage> {
+    decode_still_with_kind(path, max_side).map(|(img, _)| img)
+}
+
+/// [`decode_still`] that also tells whether the file is an animation, from the same open
+/// file (the viewer needs both; opening a file twice costs a seek on a hard disk).
+pub fn decode_still_with_kind(path: &Path, max_side: Option<u32>) -> Result<(StillImage, ContentKind)> {
     let reader = reader_for(path)?;
-    let is_ico = reader.format() == Some(ImageFormat::Ico);
-    let decoded = reader.into_decoder().and_then(|mut decoder| {
-        let orientation = decoder
-            .orientation()
-            .unwrap_or(image::metadata::Orientation::NoTransforms);
-        let has_alpha = decoder.color_type().has_alpha();
-        DynamicImage::from_decoder(decoder).map(|img| (img, orientation, has_alpha))
-    });
-    match decoded {
-        Ok((img, orientation, has_alpha)) => finish(img, orientation, has_alpha, max_side),
-        // `image` rejects PNG entries inside ICO files unless they are RGBA.
-        Err(e) if is_ico => match ico_largest_png(path) {
-            Some(png) => decode_bytes(&png, Orientation::NORMAL, max_side),
-            None => Err(ImagingError::decode(path, e)),
+    let format = reader.format();
+    let file = reader.into_inner();
+    let err = |e| ImagingError::decode(path, e);
+    let (decoded, kind) = match format {
+        Some(ImageFormat::Png) => match image::codecs::png::PngDecoder::with_limits(file, limits()) {
+            Ok(d) => {
+                let animated = d.is_apng().unwrap_or(false);
+                (decode_with(Ok(d)), kind(animated))
+            }
+            Err(e) => return Err(err(e)),
         },
-        Err(e) => Err(ImagingError::decode(path, e)),
+        Some(ImageFormat::WebP) => match image::codecs::webp::WebPDecoder::new(file) {
+            Ok(mut d) => {
+                let animated = d.has_animation();
+                let _ = d.set_limits(limits());
+                (decode_with(Ok(d)), kind(animated))
+            }
+            Err(e) => return Err(err(e)),
+        },
+        Some(f) => {
+            let mut r = ImageReader::with_format(file, f);
+            r.limits(limits());
+            let kind = if f == ImageFormat::Gif {
+                ContentKind::Animated
+            } else {
+                ContentKind::Still
+            };
+            (decode_with(r.into_decoder()), kind)
+        }
+        None => return Err(ImagingError::Unsupported(path.display().to_string())),
+    };
+    match decoded {
+        Ok((img, orientation, has_alpha)) => Ok((finish(img, orientation, has_alpha, max_side)?, kind)),
+        // `image` rejects PNG entries inside ICO files unless they are RGBA.
+        Err(e) if format == Some(ImageFormat::Ico) => match ico_largest_png(path) {
+            Some(png) => Ok((decode_bytes(&png, Orientation::NORMAL, max_side)?, ContentKind::Still)),
+            None => Err(err(e)),
+        },
+        Err(e) => Err(err(e)),
     }
+}
+
+type Decoded = (DynamicImage, image::metadata::Orientation, bool);
+
+fn decode_with<D: ImageDecoder>(decoder: image::ImageResult<D>) -> image::ImageResult<Decoded> {
+    let mut decoder = decoder?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let has_alpha = decoder.color_type().has_alpha();
+    DynamicImage::from_decoder(decoder).map(|img| (img, orientation, has_alpha))
 }
 
 /// Extracts the largest PNG-encoded entry of an ICO file.
@@ -251,6 +304,7 @@ pub fn decode_bytes(bytes: &[u8], orientation: Orientation, max_side: Option<u32
     finish(img, orientation.to_image(), has_alpha, max_side)
 }
 
+/// Downscales to `max_side`, applies the orientation and converts to RGBA.
 fn finish(
     img: DynamicImage,
     orientation: image::metadata::Orientation,

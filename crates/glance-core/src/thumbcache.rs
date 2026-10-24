@@ -82,11 +82,6 @@ impl ThumbStore {
         self.total.load(Ordering::Relaxed)
     }
 
-    pub fn set_limit(&self, bytes: u64) {
-        self.limit.store(bytes, Ordering::Relaxed);
-        self.evict_if_needed();
-    }
-
     fn file_for(&self, key: &str) -> PathBuf {
         self.dir.join(&key[..2]).join(format!("{key}.jpg"))
     }
@@ -122,13 +117,14 @@ impl ThumbStore {
 
     /// Cached bytes and source dimensions for a key.
     pub fn get(&self, key: &str) -> Option<(Vec<u8>, u32, u32)> {
-        let dims: Option<(u32, u32)> = lock(&self.conn)
-            .query_row("SELECT src_w, src_h FROM thumbs WHERE key = ?1", [key], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .ok()
-            .flatten();
+        // Every decoder thread goes through here: cached statements, short lock.
+        let dims: Option<(u32, u32)> = {
+            let conn = lock(&self.conn);
+            conn.prepare_cached("SELECT src_w, src_h FROM thumbs WHERE key = ?1")
+                .and_then(|mut st| st.query_row([key], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+                .ok()
+                .flatten()
+        };
         let (w, h) = dims?;
         match std::fs::read(self.file_for(key)) {
             Ok(bytes) => {
@@ -137,7 +133,9 @@ impl ThumbStore {
             }
             Err(_) => {
                 // The file was removed behind our back: forget the record.
-                let _ = lock(&self.conn).execute("DELETE FROM thumbs WHERE key = ?1", [key]);
+                if let Ok(mut st) = lock(&self.conn).prepare_cached("DELETE FROM thumbs WHERE key = ?1") {
+                    let _ = st.execute([key]);
+                }
                 None
             }
         }
@@ -154,12 +152,13 @@ impl ThumbStore {
         let old: Option<i64> = {
             let conn = lock(&self.conn);
             let old = conn
-                .query_row("SELECT bytes FROM thumbs WHERE key = ?1", [key], |r| r.get(0))
+                .prepare_cached("SELECT bytes FROM thumbs WHERE key = ?1")?
+                .query_row([key], |r| r.get(0))
                 .optional()?;
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT OR REPLACE INTO thumbs (key, bytes, last_access, src_w, src_h) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![key, bytes.len() as i64, now_secs(), src_w, src_h],
-            )?;
+            )?
+            .execute(params![key, bytes.len() as i64, now_secs(), src_w, src_h])?;
             old
         };
         if let Some(o) = old {
@@ -197,12 +196,20 @@ impl ThumbStore {
             }
             out
         };
-        let conn = lock(&self.conn);
-        for (k, b) in victims {
-            let _ = std::fs::remove_file(self.file_for(&k));
-            if conn.execute("DELETE FROM thumbs WHERE key = ?1", [&k]).is_ok() {
-                self.total.fetch_sub(b.max(0) as u64, Ordering::Relaxed);
+        // One transaction for the whole batch instead of a commit per thumbnail.
+        let mut conn = lock(&self.conn);
+        let Ok(tx) = conn.transaction() else { return };
+        let mut freed = 0u64;
+        if let Ok(mut st) = tx.prepare_cached("DELETE FROM thumbs WHERE key = ?1") {
+            for (k, b) in &victims {
+                let _ = std::fs::remove_file(self.file_for(k));
+                if st.execute([k]).is_ok() {
+                    freed += b.max(&0).unsigned_abs();
+                }
             }
+        }
+        if tx.commit().is_ok() {
+            self.total.fetch_sub(freed, Ordering::Relaxed);
         }
     }
 

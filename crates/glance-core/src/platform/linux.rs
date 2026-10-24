@@ -209,31 +209,83 @@ fn desktop_exec_quote(s: &str) -> String {
     out
 }
 
-pub fn register_file_associations(exe: &Path, mimes: &[&str], _extensions: &[&str]) -> std::io::Result<String> {
+fn desktop_file() -> Option<PathBuf> {
+    Some(
+        directories::BaseDirs::new()?
+            .data_dir()
+            .join("applications/glance.desktop"),
+    )
+}
+
+/// Installs `glance.desktop` (menu entry and "Open with"); `start_menu` / `desktop` have no
+/// separate meaning here.
+pub fn integrate(
+    exe: &Path,
+    mimes: &[&str],
+    _extensions: &[&str],
+    _opts: super::IntegrationOptions,
+) -> std::io::Result<()> {
     // Inside an AppImage the real executable path is in $APPIMAGE.
     let exe = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .unwrap_or_else(|| exe.to_path_buf());
-    let base = directories::BaseDirs::new().ok_or_else(|| std::io::Error::other("no home directory"))?;
-    let apps = base.data_dir().join("applications");
-    std::fs::create_dir_all(&apps)?;
+    let file = desktop_file().ok_or_else(|| std::io::Error::other("no home directory"))?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let desktop = format!(
         "[Desktop Entry]\nType=Application\nName=Glance\nGenericName=Image Viewer\nComment=Fast local image viewer\n\
          Exec={} %F\nIcon=glance\nTerminal=false\nCategories=Graphics;Viewer;\nMimeType={};\n",
         desktop_exec_quote(&exe.to_string_lossy()),
         mimes.join(";")
     );
-    std::fs::write(apps.join("glance.desktop"), desktop)?;
+    std::fs::write(&file, desktop)?;
+    if let Some(dir) = file.parent() {
+        let _ = run_quiet(Command::new("update-desktop-database").arg(dir));
+    }
+    Ok(())
+}
+
+pub fn remove_integration(_extensions: &[&str]) -> std::io::Result<()> {
+    if let Some(file) = desktop_file() {
+        let _ = std::fs::remove_file(&file);
+        if let Some(dir) = file.parent() {
+            let _ = run_quiet(Command::new("update-desktop-database").arg(dir));
+        }
+    }
+    Ok(())
+}
+
+pub fn integration_state() -> super::IntegrationState {
+    let text = desktop_file().and_then(|f| std::fs::read_to_string(f).ok());
+    let registered_exe = text.as_deref().and_then(|t| {
+        let exec = t.lines().find_map(|l| l.strip_prefix("Exec="))?;
+        let path = exec.strip_prefix('"')?.split('"').next()?;
+        Some(PathBuf::from(path.replace("\\\\", "\\")))
+    });
+    super::IntegrationState {
+        start_menu: registered_exe.is_some(),
+        registered_exe,
+        desktop: false,
+    }
+}
+
+/// Makes Glance the default for its MIME types (xdg-mime).
+pub fn open_default_apps_settings() -> std::io::Result<()> {
+    let text = desktop_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .ok_or_else(|| std::io::Error::other("glance.desktop is not installed"))?;
+    let mimes: Vec<&str> = text
+        .lines()
+        .find_map(|l| l.strip_prefix("MimeType="))
+        .map(|m| m.split(';').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
     let mut args = vec!["default", "glance.desktop"];
-    args.extend_from_slice(mimes);
-    let ok = run_quiet(Command::new("xdg-mime").args(&args));
-    let _ = run_quiet(Command::new("update-desktop-database").arg(&apps));
-    if ok {
-        Ok("Glance is now the default image viewer.".to_string())
+    args.extend(mimes);
+    if run_quiet(Command::new("xdg-mime").args(&args)) {
+        Ok(())
     } else {
-        Err(std::io::Error::other(
-            "glance.desktop was installed, but xdg-mime failed; choose Glance in your file manager's \"Open with\" dialog",
-        ))
+        Err(std::io::Error::other("xdg-mime failed"))
     }
 }
 
@@ -243,6 +295,17 @@ pub fn canonical(path: &Path) -> PathBuf {
 
 /// Focus hand-over needs no permission on Linux desktops.
 pub fn allow_foreground_handoff() {}
+
+pub fn show_error_box(title: &str, text: &str) {
+    eprintln!("{title}: {text}");
+}
+
+pub fn set_dark_title_bar(_hwnd: isize, _dark: bool) {}
+
+/// The compositor decides about blur on Linux.
+pub fn enable_backdrop_blur(_hwnd: isize) -> bool {
+    false
+}
 
 pub fn watch_limit_hint() -> Option<&'static str> {
     Some(

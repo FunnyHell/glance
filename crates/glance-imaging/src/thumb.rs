@@ -1,7 +1,7 @@
 //! Thumbnail generation and encoding.
 
-use crate::decode::{StillImage, decode_bytes, decode_still};
-use crate::exif_info::embedded_thumbnail;
+use crate::decode::{StillImage, decode_bytes, decode_still, jpeg_header, jpeg_header_dims};
+use crate::exif_info::embedded_thumbnail_from_raw;
 use crate::formats::{FileKind, kind_from_path};
 use crate::resize::{ResizeQuality, downscale_to_fit};
 use crate::{ImagingError, Result, Rgba};
@@ -32,14 +32,23 @@ pub fn make_thumbnail(path: &Path, max_side: u32) -> Result<Thumbnail> {
     from_still(still, max_side, false)
 }
 
+/// One read of the JPEG header gives the size, the orientation and the embedded thumbnail;
+/// a thumbnail that is too small is rejected by its own header, before decoding it.
 fn try_exif_thumbnail(path: &Path, max_side: u32) -> Option<Thumbnail> {
-    let (bytes, orientation) = embedded_thumbnail(path)?;
-    let still = decode_bytes(&bytes, orientation, None).ok()?;
-    if still.image.width.max(still.image.height) < max_side {
+    let file = std::fs::File::open(path).ok()?;
+    let header = jpeg_header(&mut std::io::BufReader::with_capacity(64 * 1024, file))?;
+    let (bytes, orientation) = embedded_thumbnail_from_raw(header.exif?)?;
+    let (tw, th) = jpeg_header_dims(&mut std::io::Cursor::new(&bytes))?;
+    if tw.max(th) < max_side {
         return None;
     }
+    let still = decode_bytes(&bytes, orientation, None).ok()?;
     // The EXIF thumbnail may be letterboxed to 4:3; the true aspect comes from the header.
-    let (sw, sh, _) = crate::decode::header_info(path).ok()?;
+    let (sw, sh) = if orientation.swaps_dimensions() {
+        (header.height, header.width)
+    } else {
+        (header.width, header.height)
+    };
     let thumb_aspect = still.image.width as f64 / still.image.height as f64;
     let src_aspect = sw as f64 / sh as f64;
     if (thumb_aspect - src_aspect).abs() > 0.02 {

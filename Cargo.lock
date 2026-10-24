@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "glance-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1581,16 +1581,18 @@ dependencies = [
  "glance-core",
  "glance-imaging",
  "image",
+ "raw-window-handle",
  "rayon",
  "serde",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "winresource",
 ]
 
 [[package]]
 name = "glance-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -1611,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "glance-imaging"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "criterion",
@@ -5000,6 +5002,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml",
+ "version_check",
 ]
 
 [[package]]

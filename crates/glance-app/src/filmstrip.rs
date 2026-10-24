@@ -112,7 +112,7 @@ impl Filmstrip {
                     painter.rect_stroke(
                         cell,
                         CornerRadius::same(3),
-                        Stroke::new(2.0, Color32::from_rgb(90, 160, 255)),
+                        Stroke::new(2.0, crate::style::accent().lerp_to_gamma(Color32::WHITE, 0.2)),
                         StrokeKind::Inside,
                     );
                 } else if resp.hovered() {

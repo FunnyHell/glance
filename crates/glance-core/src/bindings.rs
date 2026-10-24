@@ -675,10 +675,6 @@ impl BindingMap {
         }
         &[]
     }
-
-    pub fn is_bound(&self, trigger: &Trigger) -> bool {
-        !self.lookup(trigger).is_empty()
-    }
 }
 
 #[cfg(test)]

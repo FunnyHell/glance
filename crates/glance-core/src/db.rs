@@ -252,10 +252,8 @@ impl Db {
         {
             return Ok(id);
         }
-        conn.execute(
-            "INSERT INTO folders (path, path_key, parent_id) VALUES (?1, ?2, ?3)",
-            params![path_to_bytes(path), key, parent],
-        )?;
+        conn.prepare_cached("INSERT INTO folders (path, path_key, parent_id) VALUES (?1, ?2, ?3)")?
+            .execute(params![path_to_bytes(path), key, parent])?;
         Ok(conn.last_insert_rowid())
     }
 
@@ -434,12 +432,6 @@ impl Db {
             "UPDATE files SET rotation = ?2 WHERE id = ?1",
             params![id, quarters % 4],
         )?;
-        Ok(())
-    }
-
-    pub fn set_thumb_key(&self, id: FileId, key: &str) -> Result<()> {
-        self.conn
-            .execute("UPDATE files SET thumb_key = ?2 WHERE id = ?1", params![id, key])?;
         Ok(())
     }
 

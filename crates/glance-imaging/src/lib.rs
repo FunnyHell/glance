@@ -55,11 +55,6 @@ impl Rgba {
         self.pixels.len()
     }
 
-    /// True if every pixel is fully opaque.
-    pub fn is_opaque(&self) -> bool {
-        self.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
-    }
-
     #[inline]
     pub fn idx(&self, x: u32, y: u32) -> usize {
         (y as usize * self.width as usize + x as usize) * 4

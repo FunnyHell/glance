@@ -852,7 +852,7 @@ impl Viewer {
                     .or_else(|| env.thumbs.peek(&f.path).map(|t| (t.source_width, t.source_height)))
             })
             .map(|(w, h)| vec2(w as f32, h as f32));
-        let animate = env.settings.general.animations;
+        let animate = env.settings.general.effects();
         let step = env.settings.viewer.zoom_step;
         let wrap = env.settings.viewer.wrap_around;
         let path = self.current_path().map(Path::to_path_buf);

@@ -4,15 +4,14 @@
 //! their dimensions and capture date read (headers only, in parallel); vanished files are
 //! removed, and their user data is kept as "lost" for later matching.
 
+use crate::Result;
 use crate::db::{Db, DiskFile, FileMeta, FileRec, FolderId, FolderRec};
 use crate::folder::unix_seconds;
 use crate::platform::{self, is_hidden, path_key, path_starts_with};
 use crate::settings::WatchedFolder;
-use crate::{CoreError, Result};
 use glance_imaging::formats::kind_from_path;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -412,16 +411,6 @@ pub fn prune_unwatched(db: &mut Db, roots: &[WatchedFolder]) -> Result<Vec<crate
         }
     }
     Ok(removed)
-}
-
-/// Builds a [`DiskFile`] for a path (used after renames through the app).
-pub fn disk_file(path: &Path) -> Result<DiskFile> {
-    let meta = std::fs::metadata(path).map_err(|e| CoreError::io(path, e))?;
-    Ok(DiskFile {
-        name: path.file_name().map(OsString::from).unwrap_or_default(),
-        size: meta.len(),
-        mtime: meta.modified().map(unix_seconds).unwrap_or(0),
-    })
 }
 
 #[cfg(test)]

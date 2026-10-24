@@ -6,11 +6,14 @@ use eframe::egui::{self, Color32, Event, MouseWheelUnit, RichText};
 use glance_core::bindings::{Action, Controls, Input, Mode, Preset, Trigger};
 use glance_core::paths::AppPaths;
 use glance_core::platform;
-use glance_core::settings::{CompareLayout, GpuBackend, Grouping, Settings, SortKey, Transition};
+use glance_core::platform::IntegrationState;
+use glance_core::settings::{ACCENTS, CompareLayout, GpuBackend, Grouping, Settings, SortKey, Theme, Transition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     General,
+    Appearance,
+    System,
     Library,
     Gallery,
     Viewer,
@@ -21,8 +24,10 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [
+    const ALL: [Tab; 10] = [
         Tab::General,
+        Tab::Appearance,
+        Tab::System,
         Tab::Library,
         Tab::Gallery,
         Tab::Viewer,
@@ -35,6 +40,14 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::General => "Общие",
+            Tab::Appearance => "Оформление",
+            Tab::System => {
+                if cfg!(windows) {
+                    "Windows"
+                } else {
+                    "Система"
+                }
+            }
             Tab::Library => "Библиотека",
             Tab::Gallery => "Галерея",
             Tab::Viewer => "Просмотр",
@@ -56,7 +69,14 @@ pub enum SettingsEvent {
     /// Memory limits changed.
     LimitsChanged,
     ThemeChanged,
-    RegisterAssociations,
+    /// Register with the system ("Open with", Start menu).
+    Integrate {
+        start_menu: bool,
+        desktop: bool,
+    },
+    RemoveIntegration,
+    /// Open the system's default-apps settings for Glance.
+    MakeDefault,
 }
 
 /// Where a new trigger is being recorded.
@@ -74,6 +94,9 @@ pub struct SettingsWindow {
     capture: Option<Capture>,
     filter: String,
     exclude_input: Vec<String>,
+    /// Shortcut choices on the system tab (taken from the current state once known).
+    want_start_menu: Option<bool>,
+    want_desktop: bool,
 }
 
 impl Default for SettingsWindow {
@@ -84,6 +107,8 @@ impl Default for SettingsWindow {
             capture: None,
             filter: String::new(),
             exclude_input: Vec::new(),
+            want_start_menu: None,
+            want_desktop: false,
         }
     }
 }
@@ -157,13 +182,14 @@ fn captured_trigger(ctx: &egui::Context, double: bool) -> Option<Trigger> {
 }
 
 impl SettingsWindow {
-    /// True while a trigger is being recorded (screens must not react to input).
-    pub fn capturing(&self) -> bool {
-        self.capture.is_some()
-    }
-
     /// Returns events and whether the window stays open.
-    pub fn ui(&mut self, ctx: &egui::Context, s: &mut Settings, paths: &AppPaths) -> (Vec<SettingsEvent>, bool) {
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        s: &mut Settings,
+        paths: &AppPaths,
+        integration: Option<&IntegrationState>,
+    ) -> (Vec<SettingsEvent>, bool) {
         let mut events = Vec::new();
         let mut open = true;
         let before = s.clone();
@@ -186,7 +212,9 @@ impl SettingsWindow {
                     ui.separator();
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.vertical(|ui| match self.tab {
-                            Tab::General => general(ui, s, paths, &mut events),
+                            Tab::General => general(ui, s, paths),
+                            Tab::Appearance => appearance(ui, s),
+                            Tab::System => self.system(ui, integration, &mut events),
                             Tab::Library => self.library(ui, s, &mut events),
                             Tab::Gallery => gallery(ui, s),
                             Tab::Viewer => viewer(ui, s),
@@ -198,16 +226,112 @@ impl SettingsWindow {
                     });
                 });
             });
-        if s.general.dark_theme != before.general.dark_theme {
+        let (a, b) = (&s.general, &before.general);
+        if a.theme != b.theme
+            || a.accent != b.accent
+            || a.ui_scale != b.ui_scale
+            || a.animations != b.animations
+            || a.performance_mode != b.performance_mode
+            || a.smooth_scroll != b.smooth_scroll
+        {
             events.push(SettingsEvent::ThemeChanged);
         }
         if s.performance.memory_limit_mb != before.performance.memory_limit_mb {
             events.push(SettingsEvent::LimitsChanged);
         }
+        // Escape closes the window (unless a key is being recorded or a popup is open).
+        if self.capture.is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         if !open {
             self.capture = None;
         }
         (events, open)
+    }
+
+    fn system(&mut self, ui: &mut egui::Ui, state: Option<&IntegrationState>, events: &mut Vec<SettingsEvent>) {
+        let Some(state) = state else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Проверяю регистрацию…");
+            });
+            return;
+        };
+        let start_menu = self
+            .want_start_menu
+            .get_or_insert(state.start_menu || state.registered_exe.is_none());
+        let exe = std::env::current_exe().ok();
+        let current = match (&state.registered_exe, &exe) {
+            (Some(r), Some(e)) => platform::paths_equal(r, e),
+            _ => false,
+        };
+        ui.label(RichText::new("Интеграция с системой").strong());
+        match &state.registered_exe {
+            None => {
+                ui.label("Glance не зарегистрирован: его нет в «Открыть с помощью» и в списке приложений по умолчанию.")
+            }
+            Some(p) if current => ui.label(format!("{} Зарегистрирован: {}", icons::DOT, platform::display_path(p))),
+            Some(p) => ui.colored_label(
+                Color32::from_rgb(230, 170, 80),
+                format!(
+                    "{} Зарегистрирована другая копия: {}",
+                    icons::WARNING,
+                    platform::display_path(p)
+                ),
+            ),
+        };
+        if cfg!(windows) {
+            ui.label(format!(
+                "Ярлык в меню «Пуск»: {}; на рабочем столе: {}",
+                if state.start_menu { "есть" } else { "нет" },
+                if state.desktop { "есть" } else { "нет" }
+            ));
+            ui.add_space(4.0);
+            ui.checkbox(start_menu, "Ярлык в меню «Пуск» (поиск в «Пуске» найдёт Glance)");
+            ui.checkbox(&mut self.want_desktop, "Ярлык на рабочем столе");
+        }
+        let start_menu = *start_menu;
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let label = if state.registered_exe.is_some() {
+                "Обновить регистрацию"
+            } else {
+                "Зарегистрировать"
+            };
+            if ui
+                .button(label)
+                .on_hover_text("«Открыть с помощью», список приложений по умолчанию, ярлыки")
+                .clicked()
+            {
+                events.push(SettingsEvent::Integrate {
+                    start_menu,
+                    desktop: self.want_desktop,
+                });
+            }
+            if ui.button("Сделать просмотрщиком по умолчанию…").clicked() {
+                events.push(SettingsEvent::MakeDefault);
+            }
+            if ui
+                .add_enabled(
+                    state.registered_exe.is_some() || state.start_menu || state.desktop,
+                    egui::Button::new("Удалить из системы"),
+                )
+                .clicked()
+            {
+                events.push(SettingsEvent::RemoveIntegration);
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Только для текущего пользователя, права администратора не нужны. Windows не позволяет программам \
+                 самим становиться приложением по умолчанию — откроются «Параметры», где нужно выбрать Glance.",
+            )
+            .small()
+            .color(Color32::GRAY),
+        );
     }
 
     fn library(&mut self, ui: &mut egui::Ui, s: &mut Settings, events: &mut Vec<SettingsEvent>) {
@@ -481,13 +605,11 @@ fn relevant(mode: Mode, a: Action) -> bool {
     }
 }
 
-fn general(ui: &mut egui::Ui, s: &mut Settings, paths: &AppPaths, events: &mut Vec<SettingsEvent>) {
+fn general(ui: &mut egui::Ui, s: &mut Settings, paths: &AppPaths) {
     ui.checkbox(
         &mut s.general.single_instance,
         "Один экземпляр: открывать файлы в уже запущенном окне",
     );
-    ui.checkbox(&mut s.general.animations, "Анимации (открытие, зум)");
-    ui.checkbox(&mut s.general.dark_theme, "Тёмная тема");
     ui.separator();
     ui.label(RichText::new("Папки приложения").strong());
     let mode = if paths.portable {
@@ -515,16 +637,65 @@ fn general(ui: &mut egui::Ui, s: &mut Settings, paths: &AppPaths, events: &mut V
         .small()
         .color(Color32::GRAY),
     );
+}
+
+fn appearance(ui: &mut egui::Ui, s: &mut Settings) {
+    let g = &mut s.general;
+    egui::ComboBox::from_label("Тема")
+        .selected_text(g.theme.label())
+        .show_ui(ui, |ui| {
+            for t in Theme::ALL {
+                ui.selectable_value(&mut g.theme, t, t.label());
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Акцент:");
+        for (name, c) in ACCENTS {
+            let color = Color32::from_rgb(c[0], c[1], c[2]);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+            ui.painter().circle_filled(rect.center(), 9.0, color);
+            if g.accent == c {
+                ui.painter()
+                    .circle_stroke(rect.center(), 10.5, egui::Stroke::new(2.0, ui.visuals().text_color()));
+            }
+            if resp.on_hover_text(name).clicked() {
+                g.accent = c;
+            }
+        }
+        ui.color_edit_button_srgb(&mut g.accent).on_hover_text("Свой цвет");
+    });
+    ui.add(
+        egui::Slider::new(&mut g.ui_scale, 0.8..=1.6)
+            .step_by(0.05)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .text("Масштаб интерфейса"),
+    );
     ui.separator();
-    if ui
-        .button("Сделать Glance просмотрщиком изображений по умолчанию")
-        .clicked()
-    {
-        events.push(SettingsEvent::RegisterAssociations);
-    }
+    ui.label(RichText::new("Эффекты").strong());
+    ui.checkbox(
+        &mut g.performance_mode,
+        "Режим быстродействия: без анимаций, теней, размытия и плавной прокрутки",
+    );
+    ui.add_enabled_ui(!g.performance_mode, |ui| {
+        ui.checkbox(
+            &mut g.animations,
+            "Анимации (открытие фото, зум, переходы, появление миниатюр)",
+        );
+        ui.checkbox(&mut g.smooth_scroll, "Плавная прокрутка");
+        let gs = &mut s.gallery;
+        ui.checkbox(&mut gs.rounded_thumbs, "Скруглённые углы миниатюр");
+        ui.checkbox(&mut gs.thumb_shadow, "Тень под миниатюрами");
+        ui.checkbox(&mut gs.hover_zoom, "Миниатюра чуть увеличивается под курсором");
+    });
+    ui.label(
+        RichText::new("Полупрозрачный фон просмотра — на вкладке «Просмотр».")
+            .small()
+            .color(Color32::GRAY),
+    );
 }
 
 fn gallery(ui: &mut egui::Ui, s: &mut Settings) {
+    let theme_bg = crate::style::theme_gallery_bg(ui.ctx(), s);
     let g = &mut s.gallery;
     ui.add(egui::Slider::new(&mut g.thumb_size, 48.0..=400.0).text("Размер миниатюр"));
     ui.checkbox(&mut g.square_thumbs, "Квадратные миниатюры");
@@ -537,8 +708,8 @@ fn gallery(ui: &mut egui::Ui, s: &mut Settings) {
     });
     ui.add(egui::Slider::new(&mut g.spacing, 0.0..=32.0).text("Отступы"));
     ui.horizontal(|ui| {
-        ui.label("Цвет фона");
-        ui.color_edit_button_srgb(&mut g.background);
+        ui.label("Цвет фона:");
+        crate::style::bg_picker(ui, &mut g.background, theme_bg);
     });
     egui::ComboBox::from_label("Группировка")
         .selected_text(match g.grouping {
