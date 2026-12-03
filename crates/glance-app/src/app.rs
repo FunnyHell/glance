@@ -466,6 +466,11 @@ impl GlanceApp {
                 ViewerEvent::ToggleFullscreen => {
                     let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                    // The next picture from the gallery opens the way this one is left.
+                    let v = &mut self.settings.viewer;
+                    if v.remember_fullscreen && self.viewer.as_ref().is_some_and(|w| w.origin == Origin::Gallery) {
+                        v.open_fullscreen = !fs;
+                    }
                 }
                 ViewerEvent::Deleted(p) => self.lib(LibCmd::FileDeleted(p)),
                 ViewerEvent::Renamed(from, to) => self.lib(LibCmd::FileMoved { from, to }),

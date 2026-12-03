@@ -66,6 +66,8 @@ pub struct GeneralSettings {
     pub smooth_scroll: bool,
     /// Window size and position at the last exit (normal, not maximized, geometry).
     pub window: Option<WindowState>,
+    /// Restore the window size and position at start (`window`).
+    pub remember_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -136,6 +138,7 @@ impl Default for GeneralSettings {
             performance_mode: false,
             smooth_scroll: true,
             window: None,
+            remember_window: true,
         }
     }
 }
@@ -311,6 +314,9 @@ pub struct ViewerSettings {
     pub show_info: bool,
     /// Opening a picture from the gallery switches to full screen (as in Picasa).
     pub open_fullscreen: bool,
+    /// Leaving or entering full screen in the viewer changes `open_fullscreen`, so the next
+    /// picture opens the way the last one was left.
+    pub remember_fullscreen: bool,
     /// The desktop shows through around the picture (as in Picasa). Needs a restart: the
     /// window is created transparent.
     pub translucent: bool,
@@ -330,6 +336,7 @@ impl Default for ViewerSettings {
             space_pauses_animation: true,
             show_info: false,
             open_fullscreen: true,
+            remember_fullscreen: true,
             translucent: false,
             translucent_alpha: 160,
         }

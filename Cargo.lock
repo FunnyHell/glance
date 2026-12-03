@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "glance-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "glance-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "glance-imaging"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ab_glyph",
  "criterion",

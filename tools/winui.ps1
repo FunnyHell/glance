@@ -1,6 +1,6 @@
 # UI smoke-test helper for Windows: drives a running Glance window and takes screenshots.
 #   powershell -File tools/winui.ps1 <action> [arg1] [arg2]
-# Actions: state | screen <png> | click <x> <y> | move <x> <y> | wheel <delta> | key <SendKeys> | maximize
+# Actions: state | screen <png> | click <x> <y> | dblclick <x> <y> | move <x> <y> | wheel <delta> | key <SendKeys> | maximize
 # Coordinates are client-area pixels. `screen` captures the screen area of the window, so the
 # window must be in the foreground (see `state`).
 param([string]$action, [string]$arg1 = "", [string]$arg2 = "", [string]$title = "Glance")
@@ -33,6 +33,10 @@ switch ($action) {
    $pt = ClientPt $arg1 $arg2; [U]::SetForegroundWindow($h) | Out-Null; Start-Sleep -Milliseconds 120
    [U]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 100
    [U]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 50; [U]::mouse_event(4,0,0,0,[IntPtr]::Zero); "clicked" }
+ "dblclick" {
+   $pt = ClientPt $arg1 $arg2; [U]::SetForegroundWindow($h) | Out-Null; Start-Sleep -Milliseconds 120
+   [U]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 100
+   foreach ($i in 1, 2) { [U]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 30; [U]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 60 }; "dblclicked" }
  "move" { $pt = ClientPt $arg1 $arg2; [U]::SetCursorPos($pt.X, $pt.Y) | Out-Null; "moved" }
  "wheel" { [U]::mouse_event(0x0800,0,0,[uint32]([int]$arg1 -band 0xFFFFFFFF),[IntPtr]::Zero); "wheeled" }
  "maximize" { [U]::ShowWindow($h, 3) | Out-Null; "maximized" }

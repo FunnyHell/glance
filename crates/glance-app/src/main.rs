@@ -351,8 +351,10 @@ fn run_with(backend: GpuBackend, boot: Arc<Mutex<Option<Boot>>>) -> eframe::Resu
         .lock()
         .ok()
         .and_then(|b| {
-            b.as_ref()
-                .map(|b| (b.settings.viewer.translucent, b.settings.general.window))
+            b.as_ref().map(|b| {
+                let g = &b.settings.general;
+                (b.settings.viewer.translucent, g.window.filter(|_| g.remember_window))
+            })
         })
         .unwrap_or((false, None));
     let mut wgpu_options = eframe::WgpuConfiguration::default();

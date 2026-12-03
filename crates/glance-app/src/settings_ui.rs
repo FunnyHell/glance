@@ -610,6 +610,10 @@ fn general(ui: &mut egui::Ui, s: &mut Settings, paths: &AppPaths) {
         &mut s.general.single_instance,
         "Один экземпляр: открывать файлы в уже запущенном окне",
     );
+    ui.checkbox(
+        &mut s.general.remember_window,
+        "Запоминать размер и положение окна (иначе — стандартное окно по центру)",
+    );
     ui.separator();
     ui.label(RichText::new("Папки приложения").strong());
     let mode = if paths.portable {
@@ -746,6 +750,10 @@ fn viewer(ui: &mut egui::Ui, s: &mut Settings) {
     });
     ui.checkbox(&mut v.show_filmstrip, "Лента миниатюр внизу");
     ui.checkbox(&mut v.open_fullscreen, "Открывать из галереи на весь экран");
+    ui.checkbox(
+        &mut v.remember_fullscreen,
+        "Запоминать полный экран или окно: как вышли из полного экрана — так откроется следующее фото",
+    );
     ui.checkbox(&mut v.translucent, "Полупрозрачный фон вокруг фото, как в Picasa *");
     ui.add_enabled(
         v.translucent,
