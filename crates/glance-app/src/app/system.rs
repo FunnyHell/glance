@@ -117,20 +117,24 @@ impl GlanceApp {
             .general
             .window
             .unwrap_or(glance_core::settings::WindowState {
-                x: f32::NAN,
-                y: f32::NAN,
+                // Off every screen: the position is not restored until a normal one is known.
+                x: -100_000.0,
+                y: -100_000.0,
                 width: 1280.0,
                 height: 820.0,
                 maximized: false,
             });
         state.maximized = maximized;
         if !maximized && let (Some(outer), Some(inner)) = (outer, inner) {
-            state.x = outer.min.x.round();
-            state.y = outer.min.y.round();
-            state.width = inner.width().round();
-            state.height = inner.height().round();
+            // The viewport reports UI points (with the interface scale applied); the window is
+            // created in system units, so undo the scale.
+            let z = ctx.zoom_factor();
+            state.x = (outer.min.x * z).round();
+            state.y = (outer.min.y * z).round();
+            state.width = (inner.width() * z).round();
+            state.height = (inner.height() * z).round();
         }
-        if state.x.is_finite() && self.settings.general.window != Some(state) {
+        if self.settings.general.window != Some(state) {
             self.settings.general.window = Some(state);
         }
     }

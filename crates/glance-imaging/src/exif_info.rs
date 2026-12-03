@@ -1,8 +1,10 @@
 //! Reading the EXIF fields the application cares about.
 
 use exif::{In, Tag, Value};
+use reverse_geocoder::ReverseGeocoder;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// EXIF orientation (1..=8). 1 means "as stored".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -46,6 +48,10 @@ pub struct ExifInfo {
     pub focal_length: Option<String>,
     pub pixel_width: Option<u32>,
     pub pixel_height: Option<u32>,
+    /// Latitude in decimal degrees (negative = southern hemisphere).
+    pub latitude: Option<f64>,
+    /// Longitude in decimal degrees (negative = western hemisphere).
+    pub longitude: Option<f64>,
 }
 
 impl ExifInfo {
@@ -99,6 +105,58 @@ fn uint(exif: &exif::Exif, tag: Tag) -> Option<u32> {
     exif.get_field(tag, In::PRIMARY)?.value.get_uint(0)
 }
 
+/// The three DMS components of a GPS coordinate tag (degrees, minutes, seconds).
+fn gps_rationals(exif: &exif::Exif, tag: Tag) -> Option<[f64; 3]> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    let parts: Vec<f64> = match &field.value {
+        Value::Rational(parts) => parts.iter().map(|r| r.to_f64()).collect(),
+        _ => return None,
+    };
+    if parts.len() != 3 {
+        return None;
+    }
+    Some([parts[0], parts[1], parts[2]])
+}
+
+/// The hemisphere reference character ('N'/'S' or 'E'/'W') of a GPS ref tag.
+fn gps_ref(exif: &exif::Exif, tag: Tag) -> Option<char> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    match &field.value {
+        Value::Ascii(parts) => {
+            let s: String = parts
+                .iter()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            s.chars().find(|c| c.is_ascii_alphabetic())
+        }
+        _ => None,
+    }
+}
+
+/// Converts degrees/minutes/seconds to a signed decimal coordinate:
+/// `deg + min/60 + sec/3600`. 'S' or 'W' hemispheres make the value negative;
+/// any other (or missing) reference is treated as positive.
+pub fn dms_to_decimal(deg: f64, min: f64, sec: f64, hemisphere: char) -> Option<f64> {
+    if [deg, min, sec].iter().any(|v| v.is_nan() || v.is_infinite()) {
+        return None;
+    }
+    if !(0.0..60.0).contains(&min) || !(0.0..60.0).contains(&sec) {
+        return None;
+    }
+    let value = deg + min / 60.0 + sec / 3600.0;
+    match hemisphere.to_ascii_uppercase() {
+        'S' | 'W' => Some(-value),
+        _ => Some(value),
+    }
+}
+
+/// A signed decimal GPS coordinate from its value tag and hemisphere ref tag.
+fn gps_coordinate(exif: &exif::Exif, value_tag: Tag, ref_tag: Tag) -> Option<f64> {
+    let [deg, min, sec] = gps_rationals(exif, value_tag)?;
+    dms_to_decimal(deg, min, sec, gps_ref(exif, ref_tag).unwrap_or('N'))
+}
+
 /// Reads EXIF from any supported container. Returns `None` if there is no EXIF.
 pub fn read_info(path: &Path) -> Option<ExifInfo> {
     let exif = read_exif(path)?;
@@ -129,6 +187,8 @@ fn info_from_exif(exif: &exif::Exif) -> ExifInfo {
         focal_length: display(exif, Tag::FocalLength),
         pixel_width: uint(exif, Tag::PixelXDimension),
         pixel_height: uint(exif, Tag::PixelYDimension),
+        latitude: gps_coordinate(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef),
+        longitude: gps_coordinate(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef),
     }
 }
 
@@ -212,6 +272,31 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Reverse geocoding using the `reverse_geocoder` crate.
+///
+/// Uses a static `ReverseGeocoder` instance to avoid repeated tree construction.
+static REVERSE_GEOCODER: OnceLock<ReverseGeocoder> = OnceLock::new();
+
+fn get_reverser() -> &'static ReverseGeocoder {
+    REVERSE_GEOCODER.get_or_init(ReverseGeocoder::new)
+}
+
+/// Looks up the city and country code for given GPS coordinates.
+///
+/// Returns a string in the format `"City, CC"` (e.g., `"Rostov-on-Don, RU"`),
+/// or `None` if the location could not be resolved.
+pub fn lookup_location(lat: f64, lon: f64) -> Option<String> {
+    let result = get_reverser().search((lat, lon));
+    let record = result.record;
+    let city = record.name.as_str();
+    let country_code = record.cc.as_str();
+    eprintln!(
+        "DEBUG: lat={:.4} lon={:.4} city={:?} cc={:?}",
+        lat, lon, city, country_code
+    );
+    (!city.is_empty() && !country_code.is_empty()).then(|| format!("{city}, {country_code}"))
+}
+
 /// Formats Unix seconds as "YYYY-MM-DD HH:MM".
 pub fn format_timestamp(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
@@ -263,5 +348,41 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(info.camera().as_deref(), Some("SONY ILCE-7M3"));
+    }
+
+    #[test]
+    fn gps_hemispheres() {
+        // Северное / восточное полушария → положительные значения.
+        assert!((dms_to_decimal(47.0, 14.0, 3.6, 'N').unwrap() - 47.234333).abs() < 1e-6);
+        assert!((dms_to_decimal(39.0, 42.0, 44.4, 'E').unwrap() - 39.712333).abs() < 1e-6);
+        // Южное / западное полушарие → отрицательные значения.
+        assert!((dms_to_decimal(33.0, 51.0, 26.4, 'S').unwrap() + 33.857333).abs() < 1e-6);
+        assert!((dms_to_decimal(151.0, 12.0, 38.4, 'W').unwrap() + 151.210667).abs() < 1e-6);
+        // Строчные обозначения полушарий работают так же.
+        assert!((dms_to_decimal(10.0, 0.0, 0.0, 's').unwrap() + 10.0).abs() < 1e-6);
+        // Некорректные DMS-компоненты → None.
+        assert!(dms_to_decimal(47.0, 60.0, 0.0, 'N').is_none());
+        assert!(dms_to_decimal(47.0, 0.0, 61.0, 'N').is_none());
+        assert!(dms_to_decimal(f64::NAN, 0.0, 0.0, 'N').is_none());
+    }
+
+    #[test]
+    fn reverse_geocoding_basic() {
+        // Ростов-на-Дону: 47.23° с.ш., 39.71° в.д.
+        let result = lookup_location(47.23, 39.71);
+        eprintln!("Rostov-on-Don result: {result:?}");
+        assert!(result.is_some());
+        let binding = result.as_ref().unwrap();
+        let (city, country) = binding.split_once(", ").unwrap();
+        assert_eq!(city, "Rostov-na-Donu");
+        assert_eq!(country, "RU");
+
+        // Париж: 48.85° с.ш., 2.35° з.д.
+        let result = lookup_location(48.85, 2.35);
+        assert!(result.is_some());
+        let binding = result.as_ref().unwrap();
+        let (city, country) = binding.split_once(", ").unwrap();
+        assert_eq!(city, "Paris");
+        assert_eq!(country, "FR");
     }
 }

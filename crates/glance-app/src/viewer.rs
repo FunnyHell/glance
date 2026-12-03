@@ -787,6 +787,14 @@ impl Viewer {
                     if let Some(i) = &info.iso {
                         row("ISO", i.clone());
                     }
+                    if let (Some(lat), Some(lon)) = (info.latitude, info.longitude) {
+                        let loc = glance_imaging::exif_info::lookup_location(lat, lon);
+                        let gps_str = match loc {
+                            Some(loc) => format!("{lat:.4}, {lon:.4} ({loc})"),
+                            None => format!("{lat:.4}, {lon:.4}"),
+                        };
+                        row("GPS", gps_str);
+                    }
                     if let Some(f) = &info.focal_length {
                         row("Фокусное", f.clone());
                     }

@@ -449,58 +449,11 @@ pub fn set_dark_title_bar(hwnd: isize, dark: bool) {
     }
 }
 
-/// Windows 11 22H2+: the acrylic system backdrop behind the client area. Windows 10: the
-/// undocumented accent policy that DWM has supported since 1803.
+/// Blur behind the window through DWM's accent policy (Windows 10 1803+ and 11). Unlike the
+/// Windows 11 system backdrops (acrylic, mica), it does not switch to a plain fill whenever the
+/// window loses focus, which made the background visibly pulse on every focus change.
 pub fn enable_backdrop_blur(hwnd: isize) -> bool {
-    use windows_sys::Win32::Graphics::Dwm::{
-        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea,
-        DwmSetWindowAttribute,
-    };
-    use windows_sys::Win32::UI::Controls::MARGINS;
-    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
-    unsafe {
-        let dark: i32 = 1;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            (&dark as *const i32).cast(),
-            4,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let kind = DWMSBT_TRANSIENTWINDOW;
-        let hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE as u32, (&kind as *const i32).cast(), 4);
-        if hr >= 0 && windows_build() >= 22621 {
-            return true;
-        }
-        accent_blur(hwnd)
-    }
-}
-
-fn windows_build() -> u32 {
-    // The build number is in the registry; GetVersionEx lies without a manifest.
-    std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            "/v",
-            "CurrentBuildNumber",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .last()
-                .and_then(|n| n.parse().ok())
-        })
-        .unwrap_or(0)
+    unsafe { accent_blur(hwnd as windows_sys::Win32::Foundation::HWND) }
 }
 
 /// `SetWindowCompositionAttribute(WCA_ACCENT_POLICY, ACCENT_ENABLE_BLURBEHIND)`.
