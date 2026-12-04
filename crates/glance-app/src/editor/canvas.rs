@@ -264,6 +264,24 @@ impl Editor {
             for c in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
                 painter.rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), 1.0, Color32::WHITE);
             }
+            // The frame alone changes nothing: a button right at it (besides Enter and the
+            // side panel) makes that obvious.
+            if self.gesture.is_none() {
+                let size = vec2(110.0, 26.0);
+                let mut min = r.right_bottom() + vec2(-size.x, 8.0);
+                if min.y + size.y > viewport.bottom() - 4.0 {
+                    min.y = r.bottom() - size.y - 8.0;
+                }
+                min.x = min.x.clamp(viewport.left() + 4.0, viewport.right() - size.x - 4.0);
+                min.y = min.y.clamp(viewport.top() + 4.0, viewport.bottom() - size.y - 4.0);
+                if ui
+                    .put(Rect::from_min_size(min, size), egui::Button::new("Применить"))
+                    .on_hover_text("Обрезать по рамке (Enter)")
+                    .clicked()
+                {
+                    self.apply_crop();
+                }
+            }
         }
     }
 

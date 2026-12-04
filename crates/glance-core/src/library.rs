@@ -87,8 +87,17 @@ pub struct Library {
     tx: Sender<LibCmd>,
     rx: Receiver<LibEvent>,
     cancel: Arc<AtomicBool>,
+    /// Set once when the library is dropped; unlike `cancel` nothing ever resets it.
+    stopping: Arc<AtomicBool>,
+    /// Signalled by the worker thread when it has finished.
+    done: Receiver<()>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+
+/// How long closing the application waits for the library thread. The index is an SQLite
+/// database in WAL mode: if the thread is cut off mid-write, the last transaction is simply
+/// not there on the next start, and the next scan redoes it.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
 impl Library {
     pub fn start(
@@ -100,6 +109,8 @@ impl Library {
         let (tx, cmd_rx) = crossbeam_channel::unbounded();
         let (ev_tx, rx) = crossbeam_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (done_tx, done) = crossbeam_channel::bounded(1);
         let worker = Worker {
             db_path,
             roots,
@@ -109,18 +120,24 @@ impl Library {
             ev_tx,
             wake: Box::new(wake),
             cancel: Arc::clone(&cancel),
+            stopping: Arc::clone(&stopping),
             watcher: None,
             pending: HashSet::new(),
             last_fs_event: None,
         };
         let thread = std::thread::Builder::new()
             .name("library".into())
-            .spawn(move || worker.run())
+            .spawn(move || {
+                worker.run();
+                let _ = done_tx.send(());
+            })
             .map_err(|e| CoreError::Other(e.to_string()))?;
         Ok(Self {
             tx,
             rx,
             cancel,
+            stopping,
+            done,
             thread: Some(thread),
         })
     }
@@ -137,10 +154,20 @@ impl Library {
 
 impl Drop for Library {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Relaxed);
         self.cancel.store(true, Ordering::Relaxed);
         let _ = self.tx.send(LibCmd::Shutdown);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        // Closing the window must not hang on a long scan (a hard disk can take many
+        // seconds to finish a batch): wait a little, then let the process end anyway.
+        match self.done.recv_timeout(SHUTDOWN_WAIT) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!("library thread still busy after {SHUTDOWN_WAIT:?}; not waiting for it");
+            }
         }
     }
 }
@@ -154,6 +181,7 @@ struct Worker {
     ev_tx: Sender<LibEvent>,
     wake: Box<dyn Fn() + Send>,
     cancel: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     watcher: Option<notify::RecommendedWatcher>,
     pending: HashSet<PathBuf>,
     last_fs_event: Option<Instant>,
@@ -202,6 +230,9 @@ impl Worker {
         self.prune_and_scan(&mut db, None);
 
         loop {
+            if self.stopping.load(Ordering::Relaxed) {
+                break;
+            }
             let timeout = match self.last_fs_event {
                 Some(t) => DEBOUNCE.saturating_sub(t.elapsed()),
                 None => Duration::from_secs(3600),
@@ -331,7 +362,10 @@ impl Worker {
             Ok(_) => {}
             Err(e) => self.emit(LibEvent::Error(e.to_string())),
         }
-        self.cancel.store(false, Ordering::Relaxed);
+        // A new scan clears an earlier "stop scanning", but never a shutdown.
+        if !self.stopping.load(Ordering::Relaxed) {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
         let roots: Vec<WatchedFolder> = only.map(<[_]>::to_vec).unwrap_or_else(|| self.roots.clone());
         let mut total = ScanStats::default();
         let started = Instant::now();

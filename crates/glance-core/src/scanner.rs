@@ -46,6 +46,14 @@ pub struct ScanChanges {
 
 /// Reads metadata needed by the index: oriented dimensions and capture date.
 /// Only headers are read, never the compressed image data.
+/// [`read_meta`], or nothing once `cancel` is set (the result is then thrown away).
+fn read_meta_unless(path: &Path, cancel: &AtomicBool) -> FileMeta {
+    if cancel.load(Ordering::Relaxed) {
+        return FileMeta::default();
+    }
+    read_meta(path)
+}
+
 pub fn read_meta(path: &Path) -> FileMeta {
     match glance_imaging::decode::header_info(path) {
         Ok((width, height, exif)) => FileMeta {
@@ -172,7 +180,7 @@ pub fn scan_root(
         chunk_files += l.files.len();
         chunk.push(l);
         if chunk_files >= CHUNK_FILES || iter.peek().is_none() {
-            let ch = apply_listings(db, root, std::mem::take(&mut chunk))?;
+            let ch = apply_listings(db, root, std::mem::take(&mut chunk), cancel)?;
             stats.merge(&ch.stats);
             on_changes(ch, db);
             chunk_files = 0;
@@ -215,7 +223,7 @@ pub fn scan_dirs(db: &mut Db, root: &WatchedFolder, dirs: &[PathBuf]) -> Result<
             }
         }
     }
-    let mut changes = apply_listings(db, root, listings)?;
+    let mut changes = apply_listings(db, root, listings, &AtomicBool::new(false))?;
     for g in gone {
         if let Some(id) = db.folder_id(&g)? {
             let removed = remove_folder_tree(db, id)?;
@@ -258,7 +266,12 @@ fn parent_folder_id(known: &HashMap<Vec<u8>, FolderId>, path: &Path, root: &Path
     path.parent().and_then(|p| known.get(&path_key(p)).copied())
 }
 
-fn apply_listings(db: &mut Db, root: &WatchedFolder, mut listings: Vec<DirListing>) -> Result<ScanChanges> {
+fn apply_listings(
+    db: &mut Db,
+    root: &WatchedFolder,
+    mut listings: Vec<DirListing>,
+    cancel: &AtomicBool,
+) -> Result<ScanChanges> {
     // Parents before children so parent ids exist.
     listings.sort_by_key(|l| l.path.components().count());
     let existing: Vec<FolderRec> = db.folders()?;
@@ -316,9 +329,13 @@ fn apply_listings(db: &mut Db, root: &WatchedFolder, mut listings: Vec<DirListin
     // A dedicated pool: header reads block on disk I/O and must not occupy the global
     // rayon pool that the editor and decoders use for CPU work.
     let metas: Vec<FileMeta> = match io_pool() {
-        Some(pool) => pool.install(|| jobs.par_iter().map(|(_, p)| read_meta(p)).collect()),
-        None => jobs.iter().map(|(_, p)| read_meta(p)).collect(),
+        Some(pool) => pool.install(|| jobs.par_iter().map(|(_, p)| read_meta_unless(p, cancel)).collect()),
+        None => jobs.iter().map(|(_, p)| read_meta_unless(p, cancel)).collect(),
     };
+    // Stopped half-way: write nothing, the next scan picks the batch up again.
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(ScanChanges::default());
+    }
     let mut meta_iter = metas.into_iter();
 
     let now = unix_seconds(std::time::SystemTime::now());
