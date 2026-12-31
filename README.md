@@ -35,6 +35,16 @@
 регистрация обновится при следующем запуске. «Настройки → Windows → Удалить из системы» убирает ярлыки и записи
 в реестре.
 
+## Установка на Linux
+
+* Arch: `cd packaging/arch && makepkg -si`. Debian / Ubuntu / Mint — `.deb` из
+  [Releases](https://github.com/FunnyHell/glance/releases), остальные — AppImage оттуда же.
+* Просмотрщик по умолчанию для всех поддерживаемых форматов:
+
+  ```bash
+  xdg-mime default glance.desktop image/jpeg image/png image/gif image/webp image/bmp image/tiff image/vnd.microsoft.icon image/x-icon
+  ```
+
 ## Управление по умолчанию (просмотр)
 
 | Действие | Клавиши |
@@ -106,3 +116,12 @@ cargo build --release -p glance-app
 * `cargo run --release -p glance-core --example index_bench -- <папка>` — скорость индексации.
 * `tools/linux-check.sh`, `tools/linux-shot.sh <сценарий>` — проверки и скриншоты под Linux в Docker
   (`tools/Dockerfile.linux`).
+
+## Ветки и релизы
+
+* `main` — стабильная релизная ветка, прямые пуши без проверки не делаются.
+* Работа ведётся в `dev` или ветке задачи (`feat/<имя>`, `fix/<имя>`) → PR в `main` → merge после зелёного CI.
+* Коммиты — Conventional Commits с описанием на русском (`feat(viewer): …`, `fix(ci): …`).
+* Один workflow `.github/workflows/build.yml`: на PR и push в рабочие ветки — fmt, clippy, тесты и сборка
+  на Linux и Windows; на push в `main` — пакеты (Windows zip, `.deb`, AppImage) публикуются в GitHub Releases
+  с тегом `v<версия>-<номер сборки>`. Версия — `version` в корневом `Cargo.toml`.
