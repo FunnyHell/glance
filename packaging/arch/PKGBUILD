@@ -8,6 +8,9 @@ url="https://github.com/FunnyHell/glance"
 license=('custom')
 depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'mesa' 'dbus')
 makedepends=('cargo' 'pkgconf')
+# !debug: debuginfo=2 вместе с полным LTO Rust не помещается в память (OOM у rustc).
+# !lto: -flto из makepkg.conf превращает bundled SQLite в GCC-байткод, который lld не линкует.
+options=('!debug' '!lto')
 source=()
 sha256sums=()
 
