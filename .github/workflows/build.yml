@@ -1,0 +1,145 @@
+# Единый CI/CD Glance.
+#  - PR и push в рабочие ветки (dev, feat/**, fix/**): rustfmt, clippy, тесты и release-сборка на Linux и Windows.
+#  - push / merge в main: те же проверки, затем пакеты (Windows zip, .deb, AppImage) публикуются одним
+#    релизом в GitHub Releases с тегом v<версия из Cargo.toml>-<номер сборки>. Отдельных веток под артефакты нет.
+#  - Пакеты собираются параллельно, а релиз создаётся одним job'ом — так «Latest» всегда указывает на свежую сборку.
+name: Build
+
+on:
+  push:
+    branches: [main, dev, 'feat/**', 'fix/**']
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: Проверки (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Зависимости сборки (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev pkg-config
+      - name: Форматирование
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Тесты
+        run: cargo test --workspace
+      - name: Release-сборка
+        run: cargo build --release -p glance-app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: glance-${{ runner.os }}
+          path: |
+            target/release/glance
+            target/release/glance.exe
+          if-no-files-found: error
+
+  version:
+    name: Версия релиза
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.v.outputs.name }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        run: |
+          base=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "name=$base" >> "$GITHUB_OUTPUT"
+          echo "tag=v$base-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+  package-windows:
+    name: Пакет Windows
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Portable-архив
+        shell: pwsh
+        run: ./tools/package-windows.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  package-linux:
+    name: Пакеты Linux
+    needs: version
+    # 22.04: AppImage и .deb должны работать на старых glibc (Mint, Debian stable).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Зависимости сборки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config libfuse2
+      - name: .deb
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb -p glance-app
+          mkdir -p dist && cp target/debian/*.deb dist/
+      - name: AppImage
+        run: bash tools/build-appimage.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: error
+
+  release:
+    name: Релиз
+    needs: [version, package-windows, package-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+      - name: Публикация в GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Glance ${{ needs.version.outputs.name }} (сборка ${{ github.run_number }})
+          body: |
+            Автоматическая сборка из `main` (${{ github.sha }}).
+            Windows — portable-архив, Linux — .deb и AppImage. Arch: `cd packaging/arch && makepkg -si`.
+            Изменения: см. CHANGELOG.md.
+          files: dist/*
+          make_latest: true

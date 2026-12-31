@@ -7,7 +7,7 @@ description = "Fast local image viewer and gallery"
 
 [package.metadata.deb]
 name = "glance"
-maintainer = "Glance developers"
+maintainer = "FunnyHell"
 copyright = "Glance developers"
 section = "graphics"
 priority = "optional"

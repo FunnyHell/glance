@@ -1,10 +1,10 @@
-# Maintainer: Glance developers
+# Maintainer: FunnyHell
 pkgname=glance
-pkgver=0.1.0
+pkgver=0.1.4
 pkgrel=1
 pkgdesc="Fast local image viewer and gallery"
 arch=('x86_64' 'aarch64')
-url="https://github.com/glance-viewer/glance"
+url="https://github.com/FunnyHell/glance"
 license=('custom')
 depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'mesa' 'dbus')
 makedepends=('cargo' 'pkgconf')
