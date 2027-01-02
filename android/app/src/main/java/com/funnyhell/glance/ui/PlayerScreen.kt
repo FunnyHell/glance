@@ -123,7 +123,7 @@ interface SystemControls {
 private sealed interface Hud {
     data class Bright(val v: Float) : Hud
     data class Vol(val v: Float) : Hud
-    data class Seek(val target: Long, val delta: Long) : Hud
+    data class Seek(val target: Long, val delta: Long, val start: Long, val duration: Long) : Hud
     data object Fast : Hud
     data class Skip(val forward: Boolean) : Hud
 }
@@ -261,7 +261,7 @@ fun PlayerScreen(
                 val span = min(dur, 150_000L).toFloat()
                 seekTarget = (seekStart + totalDx / containerWidth * span).toLong().coerceIn(0, dur)
                 hudJob?.cancel()
-                hud = Hud.Seek(seekTarget, seekTarget - seekStart)
+                hud = Hud.Seek(seekTarget, seekTarget - seekStart, seekStart, dur)
             }
 
             override fun onSeekEnd() {
@@ -439,7 +439,6 @@ fun PlayerScreen(
                         hasPrev = hasPrev, hasNext = hasNext,
                         onPrev = onPrev, onNext = onNext,
                         aspect = aspect,
-                        onLock = { locked = true; controlsVisible = false; unlockVisible = true; touch() },
                         onAspect = { panel = Panel.ASPECT },
                         onAudio = { panel = Panel.AUDIO },
                         onSubs = { panel = Panel.SUBS },
@@ -447,6 +446,12 @@ fun PlayerScreen(
                         onChapters = { panel = Panel.CHAPTERS },
                         modifier = Modifier.align(Alignment.BottomCenter),
                     )
+                    // Блокировка — сбоку, на месте кнопки разблокировки, чтобы не сдвигать ряд управления.
+                    Box(Modifier.align(Alignment.CenterStart).padding(start = 12.dp)) {
+                        RoundButton(Icons.Rounded.LockOpen, "Заблокировать") {
+                            locked = true; controlsVisible = false; unlockVisible = true; touch()
+                        }
+                    }
                 }
             }
 
@@ -545,7 +550,7 @@ private fun BottomBar(
     hasPrev: Boolean, hasNext: Boolean,
     onPrev: () -> Unit, onNext: () -> Unit,
     aspect: AspectMode,
-    onLock: () -> Unit, onAspect: () -> Unit, onAudio: () -> Unit, onSubs: () -> Unit,
+    onAspect: () -> Unit, onAudio: () -> Unit, onSubs: () -> Unit,
     onSpeed: () -> Unit, onChapters: () -> Unit,
     modifier: Modifier,
 ) {
@@ -581,11 +586,10 @@ private fun BottomBar(
         }
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val hasCh = controller.chapters.isNotEmpty()
-            IconButton(onClick = onLock, modifier = Modifier.size(44.dp)) { Icon(Icons.Rounded.LockOpen, "Заблокировать", tint = Color.White) }
             IconButton(onClick = onPrev, enabled = hasPrev, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Rounded.SkipPrevious, "Предыдущее видео", tint = if (hasPrev) Color.White else Color(0x55FFFFFF))
             }
@@ -646,6 +650,24 @@ private fun HudOverlay(hud: Hud?, modifier: Modifier) {
                 Text(formatTime(h.target), color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
                 val sign = if (h.delta >= 0) "+" else "−"
                 Text("$sign${formatTime(abs(h.delta))}", color = Color(0xFFBBBBBB), fontSize = 14.sp)
+                if (h.duration > 0) {
+                    Spacer(Modifier.height(10.dp))
+                    // Полоса дорожки: заливка до новой позиции, белая риска — откуда начали.
+                    Box(Modifier.width(220.dp).height(6.dp).clip(CircleShape).background(Color(0x44FFFFFF))) {
+                        Box(Modifier.fillMaxHeight().fillMaxWidth((h.target.toFloat() / h.duration).coerceIn(0f, 1f)).background(MaterialTheme.colorScheme.primary))
+                        Box(
+                            Modifier.fillMaxHeight().width(2.dp)
+                                .align(Alignment.CenterStart)
+                                .graphicsLayer { translationX = 220.dp.toPx() * (h.start.toFloat() / h.duration).coerceIn(0f, 1f) }
+                                .background(Color.White),
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(Modifier.width(220.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("00:00", color = Color(0x99FFFFFF), fontSize = 10.sp)
+                        Text(formatTime(h.duration), color = Color(0x99FFFFFF), fontSize = 10.sp)
+                    }
+                }
             }
             Hud.Fast -> Text("×2  ⏩", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             is Hud.Skip -> Text(if (h.forward) "+10 с  ⏩" else "⏪  −10 с", color = Color.White, fontSize = 20.sp)

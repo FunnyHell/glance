@@ -20,13 +20,14 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Settings
@@ -35,7 +36,6 @@ import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -119,7 +119,10 @@ private fun GalleryScreen() {
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Glance") },
+                title = { Text(folder?.ifBlank { "—" } ?: "Glance") },
+                navigationIcon = {
+                    if (folder != null) IconButton(onClick = { folder = null }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "К альбомам") }
+                },
                 actions = {
                     IconButton(onClick = { ctx.startActivity(Intent(ctx, SettingsActivity::class.java)) }) { Icon(Icons.Rounded.Settings, "Настройки") }
                     IconButton(onClick = { askUrl = true }) { Icon(Icons.Rounded.Link, "Открыть ссылку") }
@@ -142,22 +145,30 @@ private fun GalleryScreen() {
                 }
                 return@Column
             }
-            val folders = remember(items) { items.map { it.folder }.distinct().sorted() }
-            LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item { FilterChip(folder == null, { folder = null }, { Text("Все") }) }
-                items(folders) { f -> FilterChip(folder == f, { folder = f }, { Text(f.ifBlank { "—" }) }) }
+            val albums = remember(items) {
+                items.groupBy { it.folder }.map { (name, list) -> Album(name, list) }.sortedBy { it.name.lowercase() }
             }
-            val shown = remember(items, folder) { if (folder == null) items else items.filter { it.folder == folder } }
-            if (shown.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Ничего не найдено", color = Color.Gray) }
-            }
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(if (tab == 0) 160.dp else 110.dp),
-                contentPadding = PaddingValues(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(shown, key = { it.uri.toString() }) { e -> Tile(e, loader) { ctx.openMedia(shown, e) } }
+            val current = folder?.let { f -> albums.firstOrNull { it.name == f } }
+            if (current == null) {
+                if (albums.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Ничего не найдено", color = Color.Gray) }
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(150.dp),
+                    contentPadding = PaddingValues(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(albums, key = { it.name }) { al -> AlbumTile(al, loader) { folder = al.name } }
+                }
+            } else {
+                BackHandler { folder = null }
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(if (tab == 0) 160.dp else 110.dp),
+                    contentPadding = PaddingValues(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(current.items, key = { it.uri.toString() }) { e -> Tile(e, loader) { ctx.openMedia(current.items, e) } }
+                }
             }
         }
     }
@@ -165,6 +176,26 @@ private fun GalleryScreen() {
     if (askUrl) UrlDialog(onDismiss = { askUrl = false }) { url ->
         askUrl = false
         ctx.openMedia(emptyList(), MediaEntry(url.toUri(), url, "", true, 0, 0, 0))
+    }
+}
+
+private class Album(val name: String, val items: List<MediaEntry>)
+
+@Composable
+private fun AlbumTile(album: Album, loader: ImageLoader, onClick: () -> Unit) {
+    Column(Modifier.clickable(onClick = onClick)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+            AsyncImage(model = album.items.first().uri, imageLoader = loader, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            Text(
+                album.items.size.toString(), color = Color.White, fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).clip(RoundedCornerShape(50))
+                    .background(Color(0xAA000000)).padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        Text(
+            album.name.ifBlank { "—" }, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+        )
     }
 }
 
